@@ -2,6 +2,7 @@ import React, { useState, useRef, useEffect } from 'react';
 import { FFmpeg } from '@ffmpeg/ffmpeg';
 import { toBlobURL } from '@ffmpeg/util';
 import { GoogleGenAI, Type, createPartFromUri } from '@google/genai';
+import { Analytics } from '@vercel/analytics/react';
 
 const MAX_FILE_SIZE_MB = 800;
 const MAX_FILE_BYTES = MAX_FILE_SIZE_MB * 1024 * 1024;
@@ -144,7 +145,7 @@ export default function App() {
     return new Blob([audioData.buffer], { type: 'audio/mpeg' });
   };
 
-  // Analyze audio proxy with Gemini Flash to find viral hooks, timestamps & 1-2 word captions
+  // Analyze audio proxy with Gemini Flash Lite to find viral hooks, timestamps & 1-2 word captions
   const analyzeWithGemini = async (audioBlob, videoDurationSec) => {
     setStatusText('AI scanning hooks, viral moments & word-by-word captions...');
     setProgress(28);
@@ -165,7 +166,7 @@ Rules:
 4. Estimate horizontal speaker focus offset ("subjectOffsetRatio" from 0.25 to 0.75, default 0.5 for center).`;
 
     const response = await ai.models.generateContent({
-     model: 'gemini-3.5-flash-lite',
+      model: 'gemini-3.5-flash-lite',
       contents: [
         createPartFromUri(uploadedFile.uri, uploadedFile.mimeType),
         prompt,
@@ -526,6 +527,7 @@ Rules:
           </section>
         )}
       </div>
+      <Analytics />
     </div>
   );
 }
