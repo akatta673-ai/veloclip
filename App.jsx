@@ -20,7 +20,7 @@ const CAPTION_STYLES = {
   creatorPink: { name: 'Creator Pink & White', primary: '#F472B6', secondary: '#FFFFFF' },
 };
 
-// Render a crisp transparent PNG overlay for a 1-2 word caption chunk (zero external font issues in WASM)
+// Render a crisp transparent PNG overlay for a 1-2 word caption chunk
 async function renderCaptionPng(text, width, height, color) {
   const canvas = document.createElement('canvas');
   canvas.width = width;
@@ -38,7 +38,6 @@ async function renderCaptionPng(text, width, height, color) {
   const x = width / 2;
   const y = Math.round(height * 0.78);
 
-  // Heavy dark outline + drop shadow for viral TikTok/Reels legibility
   ctx.lineJoin = 'round';
   ctx.lineWidth = Math.max(4, Math.round(fontSize * 0.16));
   ctx.strokeStyle = 'rgba(0, 0, 0, 0.95)';
@@ -112,7 +111,6 @@ export default function App() {
     localStorage.setItem('veloclip_gemini_key', apiKey.trim());
   }, [apiKey]);
 
-  // Load Multi-Threaded FFmpeg Core
   const loadFFmpeg = async () => {
     if (ffmpegLoadedRef.current && ffmpegRef.current) return ffmpegRef.current;
 
@@ -131,7 +129,6 @@ export default function App() {
     return ffmpeg;
   };
 
-  // Validate file up to 800 MB
   const handleFileSelect = (e) => {
     setErrorMsg('');
     const file = e.target.files?.[0];
@@ -145,7 +142,6 @@ export default function App() {
     setClips([]);
   };
 
-  // Extract lightweight 32kbps mono MP3 audio proxy
   const extractAudioProxy = async (ffmpeg, inputPath) => {
     setStatusText('Extracting ultra-light audio proxy for fast AI analysis...');
     setProgress(12);
@@ -168,7 +164,6 @@ export default function App() {
     return new Blob([audioData.buffer], { type: 'audio/mpeg' });
   };
 
-  // Analyze audio proxy with Gemini Flash Lite
   const analyzeWithGemini = async (audioBlob, videoDurationSec) => {
     setStatusText('AI scanning hooks, viral moments & word-by-word captions...');
     setProgress(28);
@@ -185,7 +180,7 @@ export default function App() {
 Rules:
 1. Each clip duration MUST be between ${minDur} and ${maxDur} seconds, and endTime must not exceed ${Math.floor(videoDurationSec)}.
 2. Provide a catchy viral title and virality score (1-100).
-3. Break down the exact spoken words inside each clip into rapid 1-to-2 word caption chunks with exact startOffset and endOffset (in seconds relative to the clip start, starting at 0.0).
+3. Break down the exact spoken words inside each clip into rapid 1-to-2 word caption chunks. IMPORTANT: startOffset and endOffset MUST be relative to the start of the clip (starting at 0.0 up to the clip duration, NOT absolute video timestamps).
 4. Estimate horizontal speaker focus offset ("subjectOffsetRatio" from 0.25 to 0.75, default 0.5 for center).`;
 
     const response = await ai.models.generateContent({
@@ -232,7 +227,6 @@ Rules:
     return JSON.parse(response.text);
   };
 
-  // Get exact video duration
   const getVideoDuration = (file) =>
     new Promise((resolve) => {
       const tempVideo = document.createElement('video');
@@ -245,7 +239,6 @@ Rules:
       tempVideo.src = URL.createObjectURL(file);
     });
 
-  // Main high-speed processing pipeline with burned-in captions
   const handleGenerateClips = async () => {
     if (!apiKey.trim()) {
       setErrorMsg('Please paste your Google AI Studio API key first.');
@@ -277,7 +270,6 @@ Rules:
 
       const inputPath = `${mountDir}/${videoFile.name}`;
 
-      // Step 1: Extract lightweight audio proxy & analyze with Gemini
       const audioProxyBlob = await extractAudioProxy(ffmpeg, inputPath);
       const detectedClips = await analyzeWithGemini(audioProxyBlob, videoDuration);
 
@@ -285,7 +277,6 @@ Rules:
         throw new Error('AI could not detect valid segments. Try a video with clear speech.');
       }
 
-      // Step 2: Render each clip with burned-in 1-2 word captions
       const { width: targetW, height: targetH } = RESOLUTIONS[resolution];
       const generatedResults = [];
 
@@ -295,10 +286,9 @@ Rules:
         const clipDuration = Math.max(5, Math.min(25, clip.endTime - safeStart, videoDuration - safeStart));
         const pct = 40 + Math.round(((i + 1) / detectedClips.length) * 58);
 
-        setStatusText(`Rendering clip ${i + 1} of ${detectedClips.length} with burned-in captions...`);
+        setStatusText(`Burning captions into clip ${i + 1} of ${detectedClips.length}...`);
         setProgress(pct);
 
-        // Base video crop + scale chain
         const baseFilters = [];
         if (verticalCrop) {
           const ratio = subjectCentered ? Math.max(0.2, Math.min(0.8, clip.subjectOffsetRatio || 0.5)) : 0.5;
@@ -306,10 +296,23 @@ Rules:
         }
         baseFilters.push(`scale=${targetW}:${targetH}:flags=fast_bilinear`);
 
-        // Prepare transparent PNG overlays for each caption chunk so they burn directly into the MP4
-        const validCaptions = wordCaptions && Array.isArray(clip.captions)
-          ? clip.captions.filter((c) => c.text && Number(c.endOffset) > Number(c.startOffset))
-          : [];
+        // Normalize caption timestamps in case Gemini returned absolute timestamps instead of 0-based offsets
+        const rawCaptions = wordCaptions && Array.isArray(clip.captions) ? clip.captions : [];
+        const isAbsolute = rawCaptions.length > 0 && Number(rawCaptions[0].startOffset) >= safeStart && safeStart > 2;
+
+        const validCaptions = rawCaptions
+          .map((c) => {
+            const rawStart = Number(c.startOffset) || 0;
+            const rawEnd = Number(c.endOffset) || 0;
+            const normStart = isAbsolute ? rawStart - safeStart : rawStart;
+            const normEnd = isAbsolute ? rawEnd - safeStart : rawEnd;
+            return {
+              text: c.text,
+              start: Math.max(0, normStart),
+              end: Math.min(clipDuration, normEnd),
+            };
+          })
+          .filter((c) => c.text && c.end > c.start && c.start < clipDuration);
 
         const pngFiles = [];
         const extraInputs = [];
@@ -325,14 +328,11 @@ Rules:
           await ffmpeg.writeFile(pngName, pngBytes);
           pngFiles.push(pngName);
 
-          const inputIndex = pngFiles.length; // 0 is main video, 1..N are caption PNGs
+          const inputIndex = pngFiles.length;
           extraInputs.push('-i', pngName);
 
-          const startT = Math.max(0, Number(cap.startOffset)).toFixed(2);
-          const endT = Math.min(clipDuration, Number(cap.endOffset)).toFixed(2);
           const nextLabel = `v${inputIndex}`;
-
-          filterComplex += `;[${prevLabel}][${inputIndex}:v]overlay=0:0:enable='between(t,${startT},${endT})'[${nextLabel}]`;
+          filterComplex += `;[${prevLabel}][${inputIndex}:v]overlay=0:0:enable='between(t,${cap.start.toFixed(2)},${cap.end.toFixed(2)})'[${nextLabel}]`;
           prevLabel = nextLabel;
         }
 
@@ -370,7 +370,6 @@ Rules:
 
         const exitCode = await ffmpeg.exec(ffmpegArgs);
 
-        // Clean up temporary caption PNGs immediately
         for (const pngName of pngFiles) {
           try {
             await ffmpeg.deleteFile(pngName);
@@ -420,7 +419,6 @@ Rules:
   return (
     <div className="min-h-screen bg-[#09090f] text-slate-100 px-4 py-6 md:py-10 font-sans">
       <div className="max-w-4xl mx-auto space-y-6">
-        {/* Header */}
         <header className="text-center space-y-2">
           <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-indigo-500/10 border border-indigo-500/30 text-indigo-300 text-xs font-medium">
             ⚡ Multi-Threaded 800 MB Engine • Browser-Side 1080p AI Studio
@@ -433,7 +431,6 @@ Rules:
           </p>
         </header>
 
-        {/* API Key Bar */}
         <section className="bg-slate-900/80 border border-slate-800 rounded-2xl p-4 md:p-5 space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <label className="text-sm font-semibold text-slate-200">🔑 Use Your Own Google AI Studio API Key</label>
@@ -455,10 +452,8 @@ Rules:
           />
         </section>
 
-        {/* Controls Grid */}
         <section className="bg-slate-900/80 border border-slate-800 rounded-2xl p-4 md:p-6 space-y-5">
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
-            {/* Video Upload up to 800 MB */}
             <label className="cursor-pointer bg-slate-950 hover:bg-slate-900 border border-dashed border-indigo-500/50 rounded-xl p-3.5 flex flex-col justify-between transition">
               <span className="text-xs font-semibold text-indigo-300">1. Select Video (Max 800 MB)</span>
               <span className="text-xs text-slate-400 truncate mt-1">
@@ -467,7 +462,6 @@ Rules:
               <input type="file" accept="video/mp4,video/quicktime,video/webm" onChange={handleFileSelect} className="hidden" />
             </label>
 
-            {/* Clip Count (1-20) */}
             <div className="bg-slate-950 border border-slate-800 rounded-xl p-3.5 space-y-1.5">
               <label className="text-xs font-semibold text-amber-300">2. Clips (1–20)</label>
               <select
@@ -481,7 +475,6 @@ Rules:
               </select>
             </div>
 
-            {/* Duration (12s-22s) */}
             <div className="bg-slate-950 border border-slate-800 rounded-xl p-3.5 space-y-1.5">
               <label className="text-xs font-semibold text-emerald-300">3. Duration (12s–22s)</label>
               <select
@@ -495,7 +488,6 @@ Rules:
               </select>
             </div>
 
-            {/* Output Quality */}
             <div className="bg-slate-950 border border-slate-800 rounded-xl p-3.5 space-y-1.5">
               <label className="text-xs font-semibold text-cyan-300">4. Quality (360p–1080p)</label>
               <select
@@ -510,7 +502,6 @@ Rules:
             </div>
           </div>
 
-          {/* Feature Toggles */}
           <div className="grid grid-cols-2 md:grid-cols-4 gap-3 text-xs">
             <label className="flex items-center gap-2 bg-slate-950 border border-slate-800 rounded-xl p-3 cursor-pointer">
               <input type="checkbox" checked={verticalCrop} onChange={(e) => setVerticalCrop(e.target.checked)} className="accent-indigo-500" />
@@ -530,7 +521,6 @@ Rules:
             </label>
           </div>
 
-          {/* Caption Style Selector */}
           <div className="flex flex-wrap items-center gap-2 text-xs">
             <span className="text-slate-400 font-medium mr-1">Caption Style:</span>
             {Object.entries(CAPTION_STYLES).map(([key, theme]) => (
@@ -549,14 +539,12 @@ Rules:
             ))}
           </div>
 
-          {/* Error Banner */}
           {errorMsg && (
             <div className="p-3 rounded-xl bg-red-500/10 border border-red-500/40 text-red-300 text-xs">
               ⚠️ {errorMsg}
             </div>
           )}
 
-          {/* Progress Bar */}
           {isProcessing && (
             <div className="space-y-2">
               <div className="flex justify-between text-xs text-indigo-300">
@@ -572,7 +560,6 @@ Rules:
             </div>
           )}
 
-          {/* Action Button */}
           <button
             type="button"
             onClick={handleGenerateClips}
@@ -583,7 +570,6 @@ Rules:
           </button>
         </section>
 
-        {/* Rendered Clips Grid */}
         {clips.length > 0 && (
           <section className="space-y-4">
             <h2 className="text-lg font-bold text-slate-100">🎬 Ready Viral Clips ({clips.length})</h2>
