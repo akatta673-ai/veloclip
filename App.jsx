@@ -20,15 +20,43 @@ const CAPTION_STYLES = {
   creatorPink: { name: 'Creator Pink & White', primary: '#F472B6', secondary: '#FFFFFF' },
 };
 
-function ClipCard({ clip, resolution, wordCaptions, activeTheme }) {
-  const [currentTime, setCurrentTime] = useState(0);
+// Render a crisp transparent PNG overlay for a 1-2 word caption chunk (zero external font issues in WASM)
+async function renderCaptionPng(text, width, height, color) {
+  const canvas = document.createElement('canvas');
+  canvas.width = width;
+  canvas.height = height;
+  const ctx = canvas.getContext('2d');
 
-  const activeCaption = wordCaptions && clip.captions?.length
-    ? clip.captions.find(
-        (c) => currentTime >= Number(c.startOffset) && currentTime <= Number(c.endOffset)
-      )?.text || ''
-    : '';
+  const upperText = String(text || '').trim().toUpperCase();
+  if (!upperText) return null;
 
+  const fontSize = Math.round(width * 0.088);
+  ctx.font = `900 ${fontSize}px system-ui, -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif`;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+
+  const x = width / 2;
+  const y = Math.round(height * 0.78);
+
+  // Heavy dark outline + drop shadow for viral TikTok/Reels legibility
+  ctx.lineJoin = 'round';
+  ctx.lineWidth = Math.max(4, Math.round(fontSize * 0.16));
+  ctx.strokeStyle = 'rgba(0, 0, 0, 0.95)';
+  ctx.strokeText(upperText, x, y);
+
+  ctx.shadowColor = 'rgba(0, 0, 0, 0.85)';
+  ctx.shadowBlur = Math.round(fontSize * 0.25);
+  ctx.shadowOffsetY = Math.round(fontSize * 0.08);
+
+  ctx.fillStyle = color;
+  ctx.fillText(upperText, x, y);
+
+  const blob = await new Promise((resolve) => canvas.toBlob(resolve, 'image/png'));
+  const buffer = await blob.arrayBuffer();
+  return new Uint8Array(buffer);
+}
+
+function ClipCard({ clip, resolution }) {
   return (
     <div className="bg-slate-900 border border-slate-800 rounded-2xl overflow-hidden flex flex-col">
       <div className="relative bg-black aspect-[9/16]">
@@ -36,17 +64,8 @@ function ClipCard({ clip, resolution, wordCaptions, activeTheme }) {
           src={clip.url}
           controls
           playsInline
-          onTimeUpdate={(e) => setCurrentTime(e.currentTarget.currentTime)}
           className="w-full h-full object-cover"
         />
-        {wordCaptions && activeCaption && (
-          <div
-            className="pointer-events-none absolute bottom-14 inset-x-3 text-center font-black text-xl uppercase tracking-wide drop-shadow-[0_3px_6px_rgba(0,0,0,0.95)]"
-            style={{ color: activeTheme.primary }}
-          >
-            {activeCaption}
-          </div>
-        )}
       </div>
       <div className="p-3.5 space-y-2 flex-1 flex flex-col justify-between">
         <div>
@@ -93,7 +112,7 @@ export default function App() {
     localStorage.setItem('veloclip_gemini_key', apiKey.trim());
   }, [apiKey]);
 
-  // Load Multi-Threaded FFmpeg Core (uses CPU threads via SharedArrayBuffer)
+  // Load Multi-Threaded FFmpeg Core
   const loadFFmpeg = async () => {
     if (ffmpegLoadedRef.current && ffmpegRef.current) return ffmpegRef.current;
 
@@ -126,7 +145,7 @@ export default function App() {
     setClips([]);
   };
 
-  // Extract lightweight 32kbps mono MP3 audio proxy (~10-15 MB even for 800 MB videos)
+  // Extract lightweight 32kbps mono MP3 audio proxy
   const extractAudioProxy = async (ffmpeg, inputPath) => {
     setStatusText('Extracting ultra-light audio proxy for fast AI analysis...');
     setProgress(12);
@@ -149,7 +168,7 @@ export default function App() {
     return new Blob([audioData.buffer], { type: 'audio/mpeg' });
   };
 
-  // Analyze audio proxy with Gemini Flash Lite to find viral hooks, timestamps & 1-2 word captions
+  // Analyze audio proxy with Gemini Flash Lite
   const analyzeWithGemini = async (audioBlob, videoDurationSec) => {
     setStatusText('AI scanning hooks, viral moments & word-by-word captions...');
     setProgress(28);
@@ -206,7 +225,6 @@ Rules:
       },
     });
 
-    // Clean up remote file on Gemini servers
     try {
       await ai.files.delete({ name: uploadedFile.name });
     } catch (_) {}
@@ -214,7 +232,7 @@ Rules:
     return JSON.parse(response.text);
   };
 
-  // Get exact video duration via lightweight HTML5 video metadata
+  // Get exact video duration
   const getVideoDuration = (file) =>
     new Promise((resolve) => {
       const tempVideo = document.createElement('video');
@@ -227,7 +245,7 @@ Rules:
       tempVideo.src = URL.createObjectURL(file);
     });
 
-  // Main high-speed processing pipeline
+  // Main high-speed processing pipeline with burned-in captions
   const handleGenerateClips = async () => {
     if (!apiKey.trim()) {
       setErrorMsg('Please paste your Google AI Studio API key first.');
@@ -245,12 +263,12 @@ Rules:
 
     let ffmpeg = null;
     const mountDir = '/worker_input';
+    const activeTheme = CAPTION_STYLES[captionTheme];
 
     try {
       const videoDuration = await getVideoDuration(videoFile);
       ffmpeg = await loadFFmpeg();
 
-      // Mount up to 800 MB file directly via WORKERFS (0 MB copied into JS RAM)
       setStatusText(`Mounting ${(videoFile.size / (1024 * 1024)).toFixed(1)} MB video via zero-RAM stream...`);
       try {
         await ffmpeg.createDir(mountDir);
@@ -267,7 +285,7 @@ Rules:
         throw new Error('AI could not detect valid segments. Try a video with clear speech.');
       }
 
-      // Step 2: Render each clip with even-dimension cropping, pre-input seeking & mobile-safe threads
+      // Step 2: Render each clip with burned-in 1-2 word captions
       const { width: targetW, height: targetH } = RESOLUTIONS[resolution];
       const generatedResults = [];
 
@@ -277,29 +295,67 @@ Rules:
         const clipDuration = Math.max(5, Math.min(25, clip.endTime - safeStart, videoDuration - safeStart));
         const pct = 40 + Math.round(((i + 1) / detectedClips.length) * 58);
 
-        setStatusText(`Rendering clip ${i + 1} of ${detectedClips.length}: "${clip.title}"...`);
+        setStatusText(`Rendering clip ${i + 1} of ${detectedClips.length} with burned-in captions...`);
         setProgress(pct);
 
-        // Enforce even dimensions (divisible by 2) so libx264 never fails on odd resolutions
-        const filters = [];
+        // Base video crop + scale chain
+        const baseFilters = [];
         if (verticalCrop) {
           const ratio = subjectCentered ? Math.max(0.2, Math.min(0.8, clip.subjectOffsetRatio || 0.5)) : 0.5;
-          filters.push(`crop=trunc(ih*9/16/2)*2:trunc(ih/2)*2:trunc((iw-ih*9/16)*${ratio.toFixed(2)}/2)*2:0`);
+          baseFilters.push(`crop=trunc(ih*9/16/2)*2:trunc(ih/2)*2:trunc((iw-ih*9/16)*${ratio.toFixed(2)}/2)*2:0`);
         }
-        filters.push(`scale=${targetW}:${targetH}:flags=fast_bilinear`);
+        baseFilters.push(`scale=${targetW}:${targetH}:flags=fast_bilinear`);
 
-        // Lightweight voice clarity filter (avoids heavy afftdn RAM spikes on mobile)
+        // Prepare transparent PNG overlays for each caption chunk so they burn directly into the MP4
+        const validCaptions = wordCaptions && Array.isArray(clip.captions)
+          ? clip.captions.filter((c) => c.text && Number(c.endOffset) > Number(c.startOffset))
+          : [];
+
+        const pngFiles = [];
+        const extraInputs = [];
+        let filterComplex = `[0:v]${baseFilters.join(',')}[v0]`;
+        let prevLabel = 'v0';
+
+        for (let cIdx = 0; cIdx < validCaptions.length; cIdx++) {
+          const cap = validCaptions[cIdx];
+          const pngBytes = await renderCaptionPng(cap.text, targetW, targetH, activeTheme.primary);
+          if (!pngBytes) continue;
+
+          const pngName = `cap_${i}_${cIdx}.png`;
+          await ffmpeg.writeFile(pngName, pngBytes);
+          pngFiles.push(pngName);
+
+          const inputIndex = pngFiles.length; // 0 is main video, 1..N are caption PNGs
+          extraInputs.push('-i', pngName);
+
+          const startT = Math.max(0, Number(cap.startOffset)).toFixed(2);
+          const endT = Math.min(clipDuration, Number(cap.endOffset)).toFixed(2);
+          const nextLabel = `v${inputIndex}`;
+
+          filterComplex += `;[${prevLabel}][${inputIndex}:v]overlay=0:0:enable='between(t,${startT},${endT})'[${nextLabel}]`;
+          prevLabel = nextLabel;
+        }
+
         const audioFilters = clearVoice
           ? ['-af', 'highpass=f=85,lowpass=f=8000,dynaudnorm=f=150:g=15']
           : [];
 
         const outputName = `veloclip_${i + 1}.mp4`;
 
-        const exitCode = await ffmpeg.exec([
+        const ffmpegArgs = [
           '-ss', safeStart.toFixed(2),
           '-t', clipDuration.toFixed(2),
           '-i', inputPath,
-          '-vf', filters.join(','),
+          ...extraInputs,
+        ];
+
+        if (pngFiles.length > 0) {
+          ffmpegArgs.push('-filter_complex', filterComplex, '-map', `[${prevLabel}]`, '-map', '0:a?');
+        } else {
+          ffmpegArgs.push('-vf', baseFilters.join(','));
+        }
+
+        ffmpegArgs.push(
           ...audioFilters,
           '-c:v', 'libx264',
           '-preset', 'ultrafast',
@@ -309,11 +365,20 @@ Rules:
           '-c:a', 'aac',
           '-b:a', '128k',
           '-movflags', '+faststart',
-          outputName,
-        ]);
+          outputName
+        );
+
+        const exitCode = await ffmpeg.exec(ffmpegArgs);
+
+        // Clean up temporary caption PNGs immediately
+        for (const pngName of pngFiles) {
+          try {
+            await ffmpeg.deleteFile(pngName);
+          } catch (_) {}
+        }
 
         if (exitCode !== 0) {
-          throw new Error(`FFmpeg encoding failed (code ${exitCode}). Try selecting 720p quality on mobile.`);
+          throw new Error(`FFmpeg encoding failed (code ${exitCode}). Try selecting 720p quality.`);
         }
 
         const renderedData = await ffmpeg.readFile(outputName);
@@ -322,8 +387,6 @@ Rules:
         }
 
         const blobUrl = URL.createObjectURL(new Blob([renderedData.buffer], { type: 'video/mp4' }));
-
-        // Free virtual memory immediately after creating Blob URL
         await ffmpeg.deleteFile(outputName);
 
         generatedResults.push({
@@ -333,14 +396,13 @@ Rules:
           startTime: safeStart.toFixed(1),
           endTime: (safeStart + clipDuration).toFixed(1),
           duration: clipDuration.toFixed(1),
-          captions: wordCaptions ? clip.captions : [],
           url: blobUrl,
         });
 
         setClips([...generatedResults]);
       }
 
-      setStatusText(`Completed! ${generatedResults.length} HD clips ready.`);
+      setStatusText(`Completed! ${generatedResults.length} HD clips with burned-in captions ready.`);
       setProgress(100);
     } catch (err) {
       console.error(err);
@@ -355,8 +417,6 @@ Rules:
     }
   };
 
-  const activeTheme = CAPTION_STYLES[captionTheme];
-
   return (
     <div className="min-h-screen bg-[#09090f] text-slate-100 px-4 py-6 md:py-10 font-sans">
       <div className="max-w-4xl mx-auto space-y-6">
@@ -369,7 +429,7 @@ Rules:
             VeloClip
           </h1>
           <p className="text-slate-400 text-sm md:text-base max-w-xl mx-auto">
-            Turn long videos (up to 800 MB) into subject-centered 9:16 TikToks, Reels & Shorts with crystal-clear voice and word-by-word captions.
+            Turn long videos (up to 800 MB) into subject-centered 9:16 TikToks, Reels & Shorts with crystal-clear voice and burned-in word-by-word captions.
           </p>
         </header>
 
@@ -533,8 +593,6 @@ Rules:
                   key={clip.id}
                   clip={clip}
                   resolution={resolution}
-                  wordCaptions={wordCaptions}
-                  activeTheme={activeTheme}
                 />
               ))}
             </div>
