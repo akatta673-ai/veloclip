@@ -165,7 +165,7 @@ Rules:
 4. Estimate horizontal speaker focus offset ("subjectOffsetRatio" from 0.25 to 0.75, default 0.5 for center).`;
 
     const response = await ai.models.generateContent({
-      model: 'gemini-2.5-flash',
+     model: 'gemini-3.5-flash-lite',
       contents: [
         createPartFromUri(uploadedFile.uri, uploadedFile.mimeType),
         prompt,
