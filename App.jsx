@@ -14,45 +14,24 @@ const RESOLUTIONS = {
 };
 
 const CAPTION_STYLES = {
-  viralYellow: { name: 'Viral Yellow & White', primary: '#FACC15', secondary: '#FFFFFF' },
-  cyberGreen: { name: 'Cyber Green & White', primary: '#4ADE80', secondary: '#FFFFFF' },
-  electricCyan: { name: 'Electric Cyan & Yellow', primary: '#22D3EE', secondary: '#FACC15' },
-  creatorPink: { name: 'Creator Pink & White', primary: '#F472B6', secondary: '#FFFFFF' },
+  viralYellow: { name: 'Viral Yellow & White', primary: '#FACC15', ffmpegColor: '0xFACC15' },
+  cyberGreen: { name: 'Cyber Green & White', primary: '#4ADE80', ffmpegColor: '0x4ADE80' },
+  electricCyan: { name: 'Electric Cyan & Yellow', primary: '#22D3EE', ffmpegColor: '0x22D3EE' },
+  creatorPink: { name: 'Creator Pink & White', primary: '#F472B6', ffmpegColor: '0xF472B6' },
 };
 
-// Render a crisp transparent PNG overlay for a 1-2 word caption chunk
-async function renderCaptionPng(text, width, height, color) {
-  const canvas = document.createElement('canvas');
-  canvas.width = width;
-  canvas.height = height;
-  const ctx = canvas.getContext('2d');
-
-  const upperText = String(text || '').trim().toUpperCase();
-  if (!upperText) return null;
-
-  const fontSize = Math.round(width * 0.088);
-  ctx.font = `900 ${fontSize}px system-ui, -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif`;
-  ctx.textAlign = 'center';
-  ctx.textBaseline = 'middle';
-
-  const x = width / 2;
-  const y = Math.round(height * 0.78);
-
-  ctx.lineJoin = 'round';
-  ctx.lineWidth = Math.max(4, Math.round(fontSize * 0.16));
-  ctx.strokeStyle = 'rgba(0, 0, 0, 0.95)';
-  ctx.strokeText(upperText, x, y);
-
-  ctx.shadowColor = 'rgba(0, 0, 0, 0.85)';
-  ctx.shadowBlur = Math.round(fontSize * 0.25);
-  ctx.shadowOffsetY = Math.round(fontSize * 0.08);
-
-  ctx.fillStyle = color;
-  ctx.fillText(upperText, x, y);
-
-  const blob = await new Promise((resolve) => canvas.toBlob(resolve, 'image/png'));
-  const buffer = await blob.arrayBuffer();
-  return new Uint8Array(buffer);
+// Escape special characters for FFmpeg drawtext filter
+function escapeDrawtext(text) {
+  return String(text || '')
+    .trim()
+    .toUpperCase()
+    .replace(/\\/g, '\\\\')
+    .replace(/:/g, '\\:')
+    .replace(/'/g, '')
+    .replace(/"/g, '')
+    .replace(/%/g, '\\%')
+    .replace(/\[/g, '\\[')
+    .replace(/\]/g, '\\]');
 }
 
 function ClipCard({ clip, resolution }) {
@@ -106,6 +85,7 @@ export default function App() {
 
   const ffmpegRef = useRef(null);
   const ffmpegLoadedRef = useRef(false);
+  const fontLoadedRef = useRef(false);
 
   useEffect(() => {
     localStorage.setItem('veloclip_gemini_key', apiKey.trim());
@@ -127,6 +107,23 @@ export default function App() {
     ffmpegRef.current = ffmpeg;
     ffmpegLoadedRef.current = true;
     return ffmpeg;
+  };
+
+  // Load bold TTF font into FFmpeg virtual filesystem so drawtext burns captions natively
+  const ensureCaptionFont = async (ffmpeg) => {
+    if (fontLoadedRef.current) return true;
+    try {
+      const fontUrl = 'https://raw.githubusercontent.com/google/fonts/main/ofl/montserrat/Montserrat%5Bwght%5D.ttf';
+      const res = await fetch(fontUrl);
+      if (!res.ok) throw new Error('Font fetch failed');
+      const buf = await res.arrayBuffer();
+      await ffmpeg.writeFile('font.ttf', new Uint8Array(buf));
+      fontLoadedRef.current = true;
+      return true;
+    } catch (e) {
+      console.warn('Could not load custom font:', e);
+      return false;
+    }
   };
 
   const handleFileSelect = (e) => {
@@ -261,6 +258,7 @@ Rules:
     try {
       const videoDuration = await getVideoDuration(videoFile);
       ffmpeg = await loadFFmpeg();
+      const hasFont = wordCaptions ? await ensureCaptionFont(ffmpeg) : false;
 
       setStatusText(`Mounting ${(videoFile.size / (1024 * 1024)).toFixed(1)} MB video via zero-RAM stream...`);
       try {
@@ -278,6 +276,8 @@ Rules:
       }
 
       const { width: targetW, height: targetH } = RESOLUTIONS[resolution];
+      const fontSize = Math.round(targetW * 0.082);
+      const borderW = Math.max(3, Math.round(fontSize * 0.1));
       const generatedResults = [];
 
       for (let i = 0; i < detectedClips.length; i++) {
@@ -289,51 +289,33 @@ Rules:
         setStatusText(`Burning captions into clip ${i + 1} of ${detectedClips.length}...`);
         setProgress(pct);
 
-        const baseFilters = [];
+        const filters = [];
         if (verticalCrop) {
           const ratio = subjectCentered ? Math.max(0.2, Math.min(0.8, clip.subjectOffsetRatio || 0.5)) : 0.5;
-          baseFilters.push(`crop=trunc(ih*9/16/2)*2:trunc(ih/2)*2:trunc((iw-ih*9/16)*${ratio.toFixed(2)}/2)*2:0`);
+          filters.push(`crop=trunc(ih*9/16/2)*2:trunc(ih/2)*2:trunc((iw-ih*9/16)*${ratio.toFixed(2)}/2)*2:0`);
         }
-        baseFilters.push(`scale=${targetW}:${targetH}:flags=fast_bilinear`);
+        filters.push(`scale=${targetW}:${targetH}:flags=fast_bilinear`);
 
-        // Normalize caption timestamps in case Gemini returned absolute timestamps instead of 0-based offsets
-        const rawCaptions = wordCaptions && Array.isArray(clip.captions) ? clip.captions : [];
-        const isAbsolute = rawCaptions.length > 0 && Number(rawCaptions[0].startOffset) >= safeStart && safeStart > 2;
+        // Normalize caption timestamps & chain single-pass drawtext filters
+        if (wordCaptions && hasFont && Array.isArray(clip.captions)) {
+          const rawCaptions = clip.captions;
+          const isAbsolute = rawCaptions.length > 0 && Number(rawCaptions[0].startOffset) >= safeStart && safeStart > 2;
 
-        const validCaptions = rawCaptions
-          .map((c) => {
+          for (const c of rawCaptions) {
+            const safeText = escapeDrawtext(c.text);
+            if (!safeText) continue;
+
             const rawStart = Number(c.startOffset) || 0;
             const rawEnd = Number(c.endOffset) || 0;
-            const normStart = isAbsolute ? rawStart - safeStart : rawStart;
-            const normEnd = isAbsolute ? rawEnd - safeStart : rawEnd;
-            return {
-              text: c.text,
-              start: Math.max(0, normStart),
-              end: Math.min(clipDuration, normEnd),
-            };
-          })
-          .filter((c) => c.text && c.end > c.start && c.start < clipDuration);
+            const normStart = Math.max(0, isAbsolute ? rawStart - safeStart : rawStart);
+            const normEnd = Math.min(clipDuration, isAbsolute ? rawEnd - safeStart : rawEnd);
 
-        const pngFiles = [];
-        const extraInputs = [];
-        let filterComplex = `[0:v]${baseFilters.join(',')}[v0]`;
-        let prevLabel = 'v0';
-
-        for (let cIdx = 0; cIdx < validCaptions.length; cIdx++) {
-          const cap = validCaptions[cIdx];
-          const pngBytes = await renderCaptionPng(cap.text, targetW, targetH, activeTheme.primary);
-          if (!pngBytes) continue;
-
-          const pngName = `cap_${i}_${cIdx}.png`;
-          await ffmpeg.writeFile(pngName, pngBytes);
-          pngFiles.push(pngName);
-
-          const inputIndex = pngFiles.length;
-          extraInputs.push('-i', pngName);
-
-          const nextLabel = `v${inputIndex}`;
-          filterComplex += `;[${prevLabel}][${inputIndex}:v]overlay=0:0:enable='between(t,${cap.start.toFixed(2)},${cap.end.toFixed(2)})'[${nextLabel}]`;
-          prevLabel = nextLabel;
+            if (normEnd > normStart && normStart < clipDuration) {
+              filters.push(
+                `drawtext=fontfile=font.ttf:text='${safeText}':fontcolor=${activeTheme.ffmpegColor}:fontsize=${fontSize}:borderw=${borderW}:bordercolor=black:shadowcolor=black@0.8:shadowx=2:shadowy=3:x=(w-text_w)/2:y=h*0.76:enable='between(t,${normStart.toFixed(2)},${normEnd.toFixed(2)})'`
+              );
+            }
+          }
         }
 
         const audioFilters = clearVoice
@@ -342,20 +324,11 @@ Rules:
 
         const outputName = `veloclip_${i + 1}.mp4`;
 
-        const ffmpegArgs = [
+        const exitCode = await ffmpeg.exec([
           '-ss', safeStart.toFixed(2),
           '-t', clipDuration.toFixed(2),
           '-i', inputPath,
-          ...extraInputs,
-        ];
-
-        if (pngFiles.length > 0) {
-          ffmpegArgs.push('-filter_complex', filterComplex, '-map', `[${prevLabel}]`, '-map', '0:a?');
-        } else {
-          ffmpegArgs.push('-vf', baseFilters.join(','));
-        }
-
-        ffmpegArgs.push(
+          '-vf', filters.join(','),
           ...audioFilters,
           '-c:v', 'libx264',
           '-preset', 'ultrafast',
@@ -365,16 +338,8 @@ Rules:
           '-c:a', 'aac',
           '-b:a', '128k',
           '-movflags', '+faststart',
-          outputName
-        );
-
-        const exitCode = await ffmpeg.exec(ffmpegArgs);
-
-        for (const pngName of pngFiles) {
-          try {
-            await ffmpeg.deleteFile(pngName);
-          } catch (_) {}
-        }
+          outputName,
+        ]);
 
         if (exitCode !== 0) {
           throw new Error(`FFmpeg encoding failed (code ${exitCode}). Try selecting 720p quality.`);
