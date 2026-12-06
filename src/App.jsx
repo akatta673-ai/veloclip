@@ -1,7 +1,7 @@
 import React, { useState, useRef, useEffect } from 'react';
 import { FFmpeg } from '@ffmpeg/ffmpeg';
 import { toBlobURL } from '@ffmpeg/util';
-import { GoogleGenAI, Type } from '@google/genai';
+import { GoogleGenAI, Type, createPartFromUri } from '@google/genai';
 
 const MAX_FILE_SIZE_MB = 800;
 const MAX_FILE_BYTES = MAX_FILE_SIZE_MB * 1024 * 1024;
@@ -18,6 +18,54 @@ const CAPTION_STYLES = {
   electricCyan: { name: 'Electric Cyan & Yellow', primary: '#22D3EE', secondary: '#FACC15' },
   creatorPink: { name: 'Creator Pink & White', primary: '#F472B6', secondary: '#FFFFFF' },
 };
+
+function ClipCard({ clip, resolution, wordCaptions, activeTheme }) {
+  const [currentTime, setCurrentTime] = useState(0);
+
+  const activeCaption = wordCaptions && clip.captions?.length
+    ? clip.captions.find(
+        (c) => currentTime >= Number(c.startOffset) && currentTime <= Number(c.endOffset)
+      )?.text || ''
+    : '';
+
+  return (
+    <div className="bg-slate-900 border border-slate-800 rounded-2xl overflow-hidden flex flex-col">
+      <div className="relative bg-black aspect-[9/16]">
+        <video
+          src={clip.url}
+          controls
+          playsInline
+          onTimeUpdate={(e) => setCurrentTime(e.currentTarget.currentTime)}
+          className="w-full h-full object-cover"
+        />
+        {wordCaptions && activeCaption && (
+          <div
+            className="pointer-events-none absolute bottom-14 inset-x-3 text-center font-black text-xl uppercase tracking-wide drop-shadow-[0_3px_6px_rgba(0,0,0,0.95)]"
+            style={{ color: activeTheme.primary }}
+          >
+            {activeCaption}
+          </div>
+        )}
+      </div>
+      <div className="p-3.5 space-y-2 flex-1 flex flex-col justify-between">
+        <div>
+          <div className="flex items-center justify-between text-xs text-emerald-400 font-semibold">
+            <span>Viral Score: {clip.score}/100</span>
+            <span>{clip.duration}s</span>
+          </div>
+          <h3 className="text-sm font-bold text-white mt-1 line-clamp-2">{clip.title}</h3>
+        </div>
+        <a
+          href={clip.url}
+          download={`VeloClip_${clip.id}_${resolution}.mp4`}
+          className="block w-full text-center py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-xs font-bold text-white transition"
+        >
+          ⬇ Download {resolution} MP4
+        </a>
+      </div>
+    </div>
+  );
+}
 
 export default function App() {
   const [apiKey, setApiKey] = useState(() => localStorage.getItem('veloclip_gemini_key') || '');
@@ -93,7 +141,7 @@ export default function App() {
 
     const audioData = await ffmpeg.readFile('proxy_audio.mp3');
     await ffmpeg.deleteFile('proxy_audio.mp3');
-    return new Blob([audioData.buffer], { type: 'audio/mp3' });
+    return new Blob([audioData.buffer], { type: 'audio/mpeg' });
   };
 
   // Analyze audio proxy with Gemini Flash to find viral hooks, timestamps & 1-2 word captions
@@ -104,7 +152,7 @@ export default function App() {
     const ai = new GoogleGenAI({ apiKey: apiKey.trim() });
     const uploadedFile = await ai.files.upload({
       file: audioBlob,
-      config: { mimeType: 'audio/mp3' },
+      config: { mimeType: 'audio/mpeg' },
     });
 
     const [minDur, maxDur] = durationRange.split('-').map(Number);
@@ -118,7 +166,10 @@ Rules:
 
     const response = await ai.models.generateContent({
       model: 'gemini-2.5-flash',
-      contents: [uploadedFile, prompt],
+      contents: [
+        createPartFromUri(uploadedFile.uri, uploadedFile.mimeType),
+        prompt,
+      ],
       config: {
         responseMimeType: 'application/json',
         responseSchema: {
@@ -463,35 +514,13 @@ Rules:
             <h2 className="text-lg font-bold text-slate-100">🎬 Ready Viral Clips ({clips.length})</h2>
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
               {clips.map((clip) => (
-                <div key={clip.id} className="bg-slate-900 border border-slate-800 rounded-2xl overflow-hidden flex flex-col">
-                  <div className="relative bg-black aspect-[9/16]">
-                    <video src={clip.url} controls playsInline className="w-full h-full object-cover" />
-                    {wordCaptions && clip.captions?.length > 0 && (
-                      <div
-                        className="pointer-events-none absolute bottom-12 inset-x-3 text-center font-black text-lg uppercase drop-shadow-[0_2px_4px_rgba(0,0,0,0.95)]"
-                        style={{ color: activeTheme.primary }}
-                      >
-                        {clip.captions.slice(0, 2).map((c) => c.text).join(' ')}
-                      </div>
-                    )}
-                  </div>
-                  <div className="p-3.5 space-y-2 flex-1 flex flex-col justify-between">
-                    <div>
-                      <div className="flex items-center justify-between text-xs text-emerald-400 font-semibold">
-                        <span>Viral Score: {clip.score}/100</span>
-                        <span>{clip.duration}s</span>
-                      </div>
-                      <h3 className="text-sm font-bold text-white mt-1 line-clamp-2">{clip.title}</h3>
-                    </div>
-                    <a
-                      href={clip.url}
-                      download={`VeloClip_${clip.id}_${resolution}.mp4`}
-                      className="block w-full text-center py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-xs font-bold text-white transition"
-                    >
-                      ⬇ Download {resolution} MP4
-                    </a>
-                  </div>
-                </div>
+                <ClipCard
+                  key={clip.id}
+                  clip={clip}
+                  resolution={resolution}
+                  wordCaptions={wordCaptions}
+                  activeTheme={activeTheme}
+                />
               ))}
             </div>
           </section>
