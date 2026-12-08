@@ -1,0 +1,101 @@
+import { GoogleGenAI, Type, createPartFromUri } from '@google/genai';
+
+export async function analyzeAudioWithBYOK({ apiKey, audioBlob, videoDurationSec, clipCount, durationRange }) {
+  const ai = new GoogleGenAI({ apiKey: apiKey.trim() });
+  const uploadedFile = await ai.files.upload({
+    file: audioBlob,
+    config: { mimeType: 'audio/mpeg' },
+  });
+
+  const [minDur, maxDur] = durationRange.split('-').map(Number);
+
+  const prompt = `Analyze this audio track (total video duration: ${Math.floor(videoDurationSec)} seconds) and extract the top ${clipCount} most engaging, viral short-form video segments.
+Rules:
+1. Each clip duration MUST be between ${minDur} and ${maxDur} seconds, and endTime must not exceed ${Math.floor(videoDurationSec)}.
+2. Provide a catchy viral title and virality score (1-100).
+3. Break down the exact spoken words inside each clip into rapid 1-to-2 word caption chunks. IMPORTANT: startOffset and endOffset MUST be relative to the start of the clip (starting at 0.0 up to the clip duration, NOT absolute video timestamps).
+4. Estimate horizontal speaker focus offset ("subjectOffsetRatio" from 0.25 to 0.75, default 0.5 for center).`;
+
+  try {
+    const response = await ai.models.generateContent({
+      model: 'gemini-3.5-flash-lite',
+      contents: [
+        createPartFromUri(uploadedFile.uri, uploadedFile.mimeType),
+        prompt,
+      ],
+      config: {
+        responseMimeType: 'application/json',
+        responseSchema: {
+          type: Type.ARRAY,
+          items: {
+            type: Type.OBJECT,
+            properties: {
+              title: { type: Type.STRING },
+              score: { type: Type.NUMBER },
+              startTime: { type: Type.NUMBER },
+              endTime: { type: Type.NUMBER },
+              subjectOffsetRatio: { type: Type.NUMBER },
+              captions: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    text: { type: Type.STRING },
+                    startOffset: { type: Type.NUMBER },
+                    endOffset: { type: Type.NUMBER },
+                  },
+                  required: ['text', 'startOffset', 'endOffset'],
+                },
+              },
+            },
+            required: ['title', 'score', 'startTime', 'endTime', 'captions'],
+          },
+        },
+      },
+    });
+
+    const parsed = JSON.parse(response.text);
+    return normalizeClipSegments(parsed, videoDurationSec);
+  } finally {
+    try {
+      await ai.files.delete({ name: uploadedFile.name });
+    } catch (_) {}
+  }
+}
+
+export function normalizeClipSegments(rawClips, videoDurationSec) {
+  return (rawClips || []).map((clip, idx) => {
+    const safeStart = Math.max(0, Math.min(Number(clip.startTime) || 0, Math.max(0, videoDurationSec - 5)));
+    const safeEnd = Math.min(videoDurationSec, Math.max(safeStart + 5, Number(clip.endTime) || safeStart + 15));
+    const clipDuration = safeEnd - safeStart;
+
+    const rawCaptions = Array.isArray(clip.captions) ? clip.captions : [];
+    const isAbsolute = rawCaptions.length > 0 && Number(rawCaptions[0].startOffset) >= safeStart && safeStart > 2;
+
+    const normalizedCaptions = rawCaptions
+      .map((c, cIdx) => {
+        const s = Number(c.startOffset) || 0;
+        const e = Number(c.endOffset) || 0;
+        return {
+          id: `${idx}-${cIdx}`,
+          text: String(c.text || '').trim(),
+          startOffset: Math.max(0, isAbsolute ? s - safeStart : s),
+          endOffset: Math.min(clipDuration, isAbsolute ? e - safeStart : e),
+        };
+      })
+      .filter((c) => c.text && c.endOffset > c.startOffset);
+
+    return {
+      id: idx + 1,
+      title: clip.title || `Viral Clip #${idx + 1}`,
+      score: clip.score || 90,
+      startTime: Number(safeStart.toFixed(1)),
+      endTime: Number(safeEnd.toFixed(1)),
+      duration: clipDuration.toFixed(1),
+      subjectOffsetRatio: clip.subjectOffsetRatio || 0.5,
+      captions: normalizedCaptions,
+      url: null,
+      isRendering: false,
+    };
+  });
+}
