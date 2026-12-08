@@ -1,6 +1,19 @@
 import React, { useState, useEffect } from 'react';
 import { Analytics } from '@vercel/analytics/react';
-import { Sparkles, Key, Upload, Zap, ShieldCheck, Crown } from 'lucide-react';
+import {
+  Sparkles,
+  Key,
+  Upload,
+  Zap,
+  ShieldCheck,
+  Crown,
+  User,
+  LogOut,
+  Coins,
+  X,
+  Mail,
+  Lock,
+} from 'lucide-react';
 import {
   RESOLUTIONS,
   CAPTION_STYLES,
@@ -9,10 +22,12 @@ import {
   renderSingleClip,
 } from './services/ffmpegEngine';
 import { analyzeAudioWithBYOK } from './services/aiAnalyzer';
+import { supabase } from './services/supabaseClient';
 import ClipCard from './components/ClipCard';
 
 const MAX_FILE_SIZE_MB = 800;
 const MAX_FILE_BYTES = MAX_FILE_SIZE_MB * 1024 * 1024;
+const CREDITS_PER_GENERATION = 1;
 
 export default function App() {
   const [apiKey, setApiKey] = useState(() => localStorage.getItem('veloclip_gemini_key') || '');
@@ -26,7 +41,19 @@ export default function App() {
   const [clearVoice, setClearVoice] = useState(true);
   const [wordCaptions, setWordCaptions] = useState(true);
   const [captionTheme, setCaptionTheme] = useState('viralYellow');
-  const [planTier, setPlanTier] = useState('free'); // 'free' (BYOK + subtle watermark) | 'pro' (watermark-free)
+  const [planTier, setPlanTier] = useState('free'); // 'free' | 'pro'
+
+  // Auth & Credits State
+  const [user, setUser] = useState(null);
+  const [credits, setCredits] = useState(null);
+  const [creditColumn, setCreditColumn] = useState('credits');
+  const [authModalOpen, setAuthModalOpen] = useState(false);
+  const [authMode, setAuthMode] = useState('signin'); // 'signin' | 'signup'
+  const [authEmail, setAuthEmail] = useState('');
+  const [authPassword, setAuthPassword] = useState('');
+  const [authFullName, setAuthFullName] = useState('');
+  const [authLoading, setAuthLoading] = useState(false);
+  const [authFeedback, setAuthFeedback] = useState('');
 
   const [isProcessing, setIsProcessing] = useState(false);
   const [statusText, setStatusText] = useState('');
@@ -37,6 +64,161 @@ export default function App() {
   useEffect(() => {
     localStorage.setItem('veloclip_gemini_key', apiKey.trim());
   }, [apiKey]);
+
+// Fetch user's profile & credits from Supabase
+  const loadUserProfileAndCredits = async (userId) => {
+    if (!userId) {
+      setCredits(null);
+      return;
+    }
+
+    try {
+      const { data: profile, error } = await supabase
+        .from('profiles')
+        .select('*')
+        .eq('id', userId)
+        .maybeSingle();
+
+      if (error) throw error;
+
+      if (profile) {
+        if (typeof profile.credits_remaining === 'number') {
+          setCreditColumn('credits_remaining');
+          setCredits(profile.credits_remaining);
+          if (profile.credits_remaining > 0) setPlanTier('pro');
+          return;
+        }
+        if (typeof profile.credits === 'number') {
+          setCreditColumn('credits');
+          setCredits(profile.credits);
+          if (profile.credits > 0) setPlanTier('pro');
+          return;
+        }
+        if (typeof profile.credit_balance === 'number') {
+          setCreditColumn('credit_balance');
+          setCredits(profile.credit_balance);
+          if (profile.credit_balance > 0) setPlanTier('pro');
+          return;
+        }
+      }
+
+      // Fallback: sum ledger entries if profile row has no numeric credit column
+      const { data: ledgerRows } = await supabase
+        .from('credit_ledger')
+        .select('amount, delta, credits')
+        .eq('user_id', userId);
+
+      if (Array.isArray(ledgerRows) && ledgerRows.length > 0) {
+        const total = ledgerRows.reduce((sum, row) => {
+          const val = row.amount ?? row.delta ?? row.credits ?? 0;
+          return sum + Number(val || 0);
+        }, 0);
+        setCredits(total);
+        if (total > 0) setPlanTier('pro');
+      } else {
+        setCredits(0);
+      }
+    } catch (err) {
+      console.error('Error loading user credits:', err);
+      setCredits(0);
+    }
+  };
+
+  // Listen to Supabase Auth state
+  useEffect(() => {
+    supabase.auth.getSession().then(({ data: { session } }) => {
+      const currentUser = session?.user ?? null;
+      setUser(currentUser);
+      if (currentUser) loadUserProfileAndCredits(currentUser.id);
+    });
+
+    const {
+      data: { subscription },
+    } = supabase.auth.onAuthStateChange((_event, session) => {
+      const currentUser = session?.user ?? null;
+      setUser(currentUser);
+      if (currentUser) {
+        loadUserProfileAndCredits(currentUser.id);
+      } else {
+        setCredits(null);
+        setPlanTier('free');
+      }
+    });
+
+    return () => subscription.unsubscribe();
+  }, []);
+
+  const handleAuthSubmit = async (e) => {
+    e.preventDefault();
+    setAuthLoading(true);
+    setAuthFeedback('');
+
+    try {
+      if (authMode === 'signup') {
+        const { data, error } = await supabase.auth.signUp({
+          email: authEmail.trim(),
+          password: authPassword,
+          options: {
+            data: { full_name: authFullName.trim() || authEmail.split('@')[0] },
+          },
+        });
+        if (error) throw error;
+
+        if (data.session) {
+          setAuthModalOpen(false);
+          setAuthEmail('');
+          setAuthPassword('');
+          setAuthFullName('');
+        } else {
+          setAuthFeedback('Account created! Check your email inbox to confirm your address, then sign in.');
+        }
+      } else {
+        const { error } = await supabase.auth.signInWithPassword({
+          email: authEmail.trim(),
+          password: authPassword,
+        });
+        if (error) throw error;
+
+        setAuthModalOpen(false);
+        setAuthEmail('');
+        setAuthPassword('');
+      }
+    } catch (err) {
+      setAuthFeedback(err.message || 'Authentication failed.');
+    } finally {
+      setAuthLoading(false);
+    }
+  };
+
+  const handleSignOut = async () => {
+    await supabase.auth.signOut();
+    setUser(null);
+    setCredits(null);
+    setPlanTier('free');
+  };
+
+  const deductUserCredits = async (amount, reasonText) => {
+    if (!user || typeof credits !== 'number') return;
+    const nextBalance = Math.max(0, credits - amount);
+
+    try {
+      await supabase
+        .from('profiles')
+        .update({ [creditColumn]: nextBalance })
+        .eq('id', user.id);
+
+      await supabase.from('credit_ledger').insert({
+        user_id: user.id,
+        delta: -amount,
+        reason: reasonText,
+      });
+
+      setCredits(nextBalance);
+      if (nextBalance === 0) setPlanTier('free');
+    } catch (err) {
+      console.error('Credit deduction sync warning:', err.message);
+    }
+  };
 
   const getVideoDuration = (file) =>
     new Promise((resolve) => {
@@ -67,11 +249,15 @@ export default function App() {
 
   const handleGenerateClips = async () => {
     if (!apiKey.trim()) {
-      setErrorMsg('Please paste your Google AI Studio API key first (or sign in when Pro Hosted Credits launch).');
+      setErrorMsg('Please paste your Google AI Studio API key first.');
       return;
     }
     if (!videoFile) {
       setErrorMsg('Please select a video file (up to 800 MB).');
+      return;
+    }
+    if (user && planTier === 'pro' && typeof credits === 'number' && credits < CREDITS_PER_GENERATION) {
+      setErrorMsg('You have 0 Pro credits remaining. Switch to Free BYOK Mode or top up credits.');
       return;
     }
 
@@ -114,6 +300,7 @@ export default function App() {
 
       setClips(detectedClips);
       const updatedList = [...detectedClips];
+      const useWatermark = !(user && planTier === 'pro' && (credits ?? 0) > 0);
 
       for (let i = 0; i < updatedList.length; i++) {
         const currentClip = updatedList[i];
@@ -132,7 +319,7 @@ export default function App() {
           clearVoice,
           wordCaptions,
           captionTheme,
-          includeWatermark: planTier === 'free',
+          includeWatermark: useWatermark,
         });
 
         updatedList[i] = {
@@ -141,6 +328,14 @@ export default function App() {
           duration: rendered.duration,
         };
         setClips([...updatedList]);
+      }
+
+      // Deduct 1 credit if signed in and using Pro watermark-free mode
+      if (user && planTier === 'pro' && (credits ?? 0) > 0) {
+        await deductUserCredits(
+          CREDITS_PER_GENERATION,
+          `Generated ${updatedList.length} clips (${resolution})`
+        );
       }
 
       setStatusText(`Completed! ${updatedList.length} HD clips ready.`);
@@ -168,6 +363,7 @@ export default function App() {
 
     let ffmpeg = null;
     const mountDir = '/worker_input';
+    const useWatermark = !(user && planTier === 'pro' && (credits ?? 0) > 0);
 
     try {
       ffmpeg = await getFFmpegInstance();
@@ -188,7 +384,7 @@ export default function App() {
         clearVoice,
         wordCaptions,
         captionTheme,
-        includeWatermark: planTier === 'free',
+        includeWatermark: useWatermark,
       });
 
       handleUpdateClip(targetClip.id, {
@@ -208,6 +404,20 @@ export default function App() {
     }
   };
 
+  const toggleTierMode = () => {
+    if (!user) {
+      setAuthMode('signin');
+      setAuthFeedback('Sign in or create a free account to get 15 Pro watermark-free credits!');
+      setAuthModalOpen(true);
+      return;
+    }
+    if (planTier === 'free' && (credits ?? 0) <= 0) {
+      setErrorMsg('You have 0 credits left. Running in Free BYOK Mode.');
+      return;
+    }
+    setPlanTier(planTier === 'free' ? 'pro' : 'free');
+  };
+
   return (
     <div className="min-h-screen bg-[#09090f] text-slate-100 px-4 py-6 md:py-10 font-sans">
       <div className="max-w-5xl mx-auto space-y-6">
@@ -222,22 +432,63 @@ export default function App() {
             </span>
           </div>
 
-          <div className="flex items-center gap-2 text-xs">
-            <span className="hidden sm:inline-flex items-center gap-1 text-slate-400 mr-2">
+          <div className="flex flex-wrap items-center gap-2 text-xs">
+            <span className="hidden md:inline-flex items-center gap-1 text-slate-400 mr-2">
               <ShieldCheck className="w-3.5 h-3.5 text-emerald-400" /> Local Zero-Upload Engine
             </span>
-            <button
-              type="button"
-              onClick={() => setPlanTier(planTier === 'free' ? 'pro' : 'free')}
-              className={`px-3 py-1.5 rounded-xl font-semibold inline-flex items-center gap-1.5 border transition ${
-                planTier === 'pro'
-                  ? 'bg-amber-500/20 border-amber-400 text-amber-200'
-                  : 'bg-indigo-600 hover:bg-indigo-500 border-indigo-500 text-white'
-              }`}
-            >
-              <Crown className="w-3.5 h-3.5" />
-              {planTier === 'pro' ? 'Pro Mode (No Watermark)' : 'Free BYOK Mode'}
-            </button>
+
+            {user ? (
+              <>
+                <div className="px-3 py-1.5 rounded-xl bg-amber-500/15 border border-amber-400/40 text-amber-200 font-semibold inline-flex items-center gap-1.5">
+                  <Coins className="w-3.5 h-3.5 text-amber-400" />
+                  <span>{credits !== null ? `${credits} Credits` : '...'}</span>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={toggleTierMode}
+                  className={`px-3 py-1.5 rounded-xl font-semibold inline-flex items-center gap-1.5 border transition ${
+                    planTier === 'pro'
+                      ? 'bg-emerald-500/20 border-emerald-400 text-emerald-200'
+                      : 'bg-slate-800 border-slate-700 text-slate-300 hover:border-slate-500'
+                  }`}
+                >
+                  <Crown className="w-3.5 h-3.5" />
+                  {planTier === 'pro' ? 'Pro Mode (No Watermark)' : 'Free BYOK Mode'}
+                </button>
+
+                <button
+                  type="button"
+                  onClick={handleSignOut}
+                  title={user.email}
+                  className="px-2.5 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-300 inline-flex items-center gap-1"
+                >
+                  <LogOut className="w-3.5 h-3.5" />
+                  <span className="hidden sm:inline">Sign Out</span>
+                </button>
+              </>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  onClick={toggleTierMode}
+                  className="px-3 py-1.5 rounded-xl font-semibold inline-flex items-center gap-1.5 bg-amber-500/15 hover:bg-amber-500/25 border border-amber-400/40 text-amber-200 transition"
+                >
+                  <Crown className="w-3.5 h-3.5" /> Claim 15 Free Pro Credits
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAuthMode('signin');
+                    setAuthFeedback('');
+                    setAuthModalOpen(true);
+                  }}
+                  className="px-3.5 py-1.5 rounded-xl font-semibold inline-flex items-center gap-1.5 bg-indigo-600 hover:bg-indigo-500 text-white transition"
+                >
+                  <User className="w-3.5 h-3.5" /> Sign In
+                </button>
+              </>
+            )}
           </div>
         </nav>
 
@@ -396,7 +647,11 @@ export default function App() {
             className="w-full py-3.5 rounded-xl font-bold text-sm md:text-base bg-gradient-to-r from-indigo-600 via-purple-600 to-pink-600 hover:opacity-95 disabled:opacity-50 transition shadow-lg shadow-indigo-500/20 flex items-center justify-center gap-2"
           >
             <Sparkles className="w-4 h-4" />
-            {isProcessing ? 'Turbo Processing Video...' : 'Generate Viral Clips'}
+            {isProcessing
+              ? 'Turbo Processing Video...'
+              : user && planTier === 'pro'
+              ? `Generate Viral Clips (1 Credit • No Watermark)`
+              : 'Generate Viral Clips (Free BYOK)'}
           </button>
         </section>
 
@@ -405,7 +660,9 @@ export default function App() {
             <div className="flex items-center justify-between">
               <h2 className="text-lg font-bold text-slate-100">🎬 Ready Viral Clips ({clips.length})</h2>
               <span className="text-xs text-slate-400">
-                {planTier === 'free' ? 'Free Tier: Subtle VELOCLIP watermark applied' : 'Pro Tier: Watermark-free HD export'}
+                {user && planTier === 'pro'
+                  ? 'Pro Tier: Watermark-free HD export'
+                  : 'Free Tier: Subtle VELOCLIP watermark applied'}
               </span>
             </div>
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
@@ -422,10 +679,133 @@ export default function App() {
           </section>
         )}
       </div>
+
+      {/* Sign In / Sign Up Modal */}
+      {authModalOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm px-4">
+          <div className="w-full max-w-md bg-slate-900 border border-slate-800 rounded-2xl p-6 space-y-5 shadow-2xl">
+            <div className="flex items-center justify-between">
+              <div>
+                <h3 className="text-lg font-bold text-white">
+                  {authMode === 'signin' ? 'Welcome Back to VeloClip' : 'Create Your Free VeloClip Account'}
+                </h3>
+                <p className="text-xs text-slate-400 mt-0.5">
+                  {authMode === 'signin'
+                    ? 'Sign in to access your Pro credits and watermark-free exports.'
+                    : 'Get 15 free starter credits automatically on signup.'}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setAuthModalOpen(false)}
+                className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <form onSubmit={handleAuthSubmit} className="space-y-3.5">
+              {authMode === 'signup' && (
+                <div>
+                  <label className="block text-xs font-medium text-slate-300 mb-1">Full Name</label>
+                  <input
+                    type="text"
+                    value={authFullName}
+                    onChange={(e) => setAuthFullName(e.target.value)}
+                    placeholder="Atta Ullah"
+                    className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3.5 py-2.5 text-sm text-white focus:outline-none focus:border-indigo-500"
+                  />
+                </div>
+              )}
+
+              <div>
+                <label className="block text-xs font-medium text-slate-300 mb-1">Email</label>
+                <div className="relative">
+                  <Mail className="w-4 h-4 text-slate-500 absolute left-3.5 top-3" />
+                  <input
+                    type="email"
+                    required
+                    value={authEmail}
+                    onChange={(e) => setAuthEmail(e.target.value)}
+                    placeholder="you@example.com"
+                    className="w-full bg-slate-950 border border-slate-700 rounded-xl pl-10 pr-3.5 py-2.5 text-sm text-white focus:outline-none focus:border-indigo-500"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-slate-300 mb-1">Password</label>
+                <div className="relative">
+                  <Lock className="w-4 h-4 text-slate-500 absolute left-3.5 top-3" />
+                  <input
+                    type="password"
+                    required
+                    minLength={6}
+                    value={authPassword}
+                    onChange={(e) => setAuthPassword(e.target.value)}
+                    placeholder="••••••••"
+                    className="w-full bg-slate-950 border border-slate-700 rounded-xl pl-10 pr-3.5 py-2.5 text-sm text-white focus:outline-none focus:border-indigo-500"
+                  />
+                </div>
+              </div>
+
+              {authFeedback && (
+                <div className="p-2.5 rounded-xl bg-indigo-500/15 border border-indigo-500/30 text-indigo-200 text-xs">
+                  {authFeedback}
+                </div>
+              )}
+
+              <button
+                type="submit"
+                disabled={authLoading}
+                className="w-full py-2.5 rounded-xl font-bold text-sm bg-gradient-to-r from-indigo-600 to-purple-600 hover:opacity-95 disabled:opacity-50 text-white transition"
+              >
+                {authLoading
+                  ? 'Please wait...'
+                  : authMode === 'signin'
+                  ? 'Sign In'
+                  : 'Sign Up & Claim 15 Credits'}
+              </button>
+            </form>
+
+            <div className="text-center text-xs text-slate-400 pt-1 border-t border-slate-800">
+              {authMode === 'signin' ? (
+                <>
+                  Don&apos;t have an account?{' '}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAuthMode('signup');
+                      setAuthFeedback('');
+                    }}
+                    className="text-indigo-400 hover:underline font-semibold"
+                  >
+                    Create one free
+                  </button>
+                </>
+              ) : (
+                <>
+                  Already have an account?{' '}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAuthMode('signin');
+                      setAuthFeedback('');
+                    }}
+                    className="text-indigo-400 hover:underline font-semibold"
+                  >
+                    Sign in
+                  </button>
+                </>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
       <Analytics />
     </div>
   );
 }
-
 //cd ai-video-clipper
 //npm run dev
