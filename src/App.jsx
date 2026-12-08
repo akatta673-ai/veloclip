@@ -1,76 +1,23 @@
-import React, { useState, useRef, useEffect } from 'react';
-import { FFmpeg } from '@ffmpeg/ffmpeg';
-import { toBlobURL } from '@ffmpeg/util';
-import { GoogleGenAI, Type, createPartFromUri } from '@google/genai';
+import React, { useState, useEffect } from 'react';
 import { Analytics } from '@vercel/analytics/react';
+import { Sparkles, Key, Upload, Zap, ShieldCheck, Crown } from 'lucide-react';
+import {
+  RESOLUTIONS,
+  CAPTION_STYLES,
+  getFFmpegInstance,
+  extractAudioProxy,
+  renderSingleClip,
+} from './services/ffmpegEngine';
+import { analyzeAudioWithBYOK } from './services/aiAnalyzer';
+import ClipCard from './components/ClipCard';
 
 const MAX_FILE_SIZE_MB = 800;
 const MAX_FILE_BYTES = MAX_FILE_SIZE_MB * 1024 * 1024;
 
-const RESOLUTIONS = {
-  '360p': { width: 360, height: 640, label: '360p Fast Preview' },
-  '720p': { width: 720, height: 1280, label: '720p HD Social' },
-  '1080p': { width: 1080, height: 1920, label: '1080p Full HD' },
-};
-
-const CAPTION_STYLES = {
-  viralYellow: { name: 'Viral Yellow & White', primary: '#FACC15', secondary: '#FFFFFF' },
-  cyberGreen: { name: 'Cyber Green & White', primary: '#4ADE80', secondary: '#FFFFFF' },
-  electricCyan: { name: 'Electric Cyan & Yellow', primary: '#22D3EE', secondary: '#FACC15' },
-  creatorPink: { name: 'Creator Pink & White', primary: '#F472B6', secondary: '#FFFFFF' },
-};
-
-function ClipCard({ clip, resolution, wordCaptions, activeTheme }) {
-  const [currentTime, setCurrentTime] = useState(0);
-
-  const activeCaption = wordCaptions && clip.captions?.length
-    ? clip.captions.find(
-        (c) => currentTime >= Number(c.startOffset) && currentTime <= Number(c.endOffset)
-      )?.text || ''
-    : '';
-
-  return (
-    <div className="bg-slate-900 border border-slate-800 rounded-2xl overflow-hidden flex flex-col">
-      <div className="relative bg-black aspect-[9/16]">
-        <video
-          src={clip.url}
-          controls
-          playsInline
-          onTimeUpdate={(e) => setCurrentTime(e.currentTarget.currentTime)}
-          className="w-full h-full object-cover"
-        />
-        {wordCaptions && activeCaption && (
-          <div
-            className="pointer-events-none absolute bottom-14 inset-x-3 text-center font-black text-xl uppercase tracking-wide drop-shadow-[0_3px_6px_rgba(0,0,0,0.95)]"
-            style={{ color: activeTheme.primary }}
-          >
-            {activeCaption}
-          </div>
-        )}
-      </div>
-      <div className="p-3.5 space-y-2 flex-1 flex flex-col justify-between">
-        <div>
-          <div className="flex items-center justify-between text-xs text-emerald-400 font-semibold">
-            <span>Viral Score: {clip.score}/100</span>
-            <span>{clip.duration}s</span>
-          </div>
-          <h3 className="text-sm font-bold text-white mt-1 line-clamp-2">{clip.title}</h3>
-        </div>
-        <a
-          href={clip.url}
-          download={`VeloClip_${clip.id}_${resolution}.mp4`}
-          className="block w-full text-center py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-xs font-bold text-white transition"
-        >
-          ⬇ Download {resolution} MP4
-        </a>
-      </div>
-    </div>
-  );
-}
-
 export default function App() {
   const [apiKey, setApiKey] = useState(() => localStorage.getItem('veloclip_gemini_key') || '');
   const [videoFile, setVideoFile] = useState(null);
+  const [videoDuration, setVideoDuration] = useState(60);
   const [clipCount, setClipCount] = useState(5);
   const [durationRange, setDurationRange] = useState('12-22');
   const [resolution, setResolution] = useState('720p');
@@ -79,6 +26,7 @@ export default function App() {
   const [clearVoice, setClearVoice] = useState(true);
   const [wordCaptions, setWordCaptions] = useState(true);
   const [captionTheme, setCaptionTheme] = useState('viralYellow');
+  const [planTier, setPlanTier] = useState('free'); // 'free' (BYOK + subtle watermark) | 'pro' (watermark-free)
 
   const [isProcessing, setIsProcessing] = useState(false);
   const [statusText, setStatusText] = useState('');
@@ -86,131 +34,10 @@ export default function App() {
   const [clips, setClips] = useState([]);
   const [errorMsg, setErrorMsg] = useState('');
 
-  const ffmpegRef = useRef(null);
-  const ffmpegLoadedRef = useRef(false);
-
   useEffect(() => {
     localStorage.setItem('veloclip_gemini_key', apiKey.trim());
   }, [apiKey]);
 
-  // Load Multi-Threaded FFmpeg Core (uses all CPU cores via SharedArrayBuffer)
-  const loadFFmpeg = async () => {
-    if (ffmpegLoadedRef.current && ffmpegRef.current) return ffmpegRef.current;
-
-    setStatusText('Initializing multi-threaded FFmpeg engine...');
-    const ffmpeg = new FFmpeg();
-    const baseURL = 'https://unpkg.com/@ffmpeg/core-mt@0.12.6/dist/esm';
-
-    await ffmpeg.load({
-      coreURL: await toBlobURL(`${baseURL}/ffmpeg-core.js`, 'text/javascript'),
-      wasmURL: await toBlobURL(`${baseURL}/ffmpeg-core.wasm`, 'application/wasm'),
-      workerURL: await toBlobURL(`${baseURL}/ffmpeg-core.worker.js`, 'text/javascript'),
-    });
-
-    ffmpegRef.current = ffmpeg;
-    ffmpegLoadedRef.current = true;
-    return ffmpeg;
-  };
-
-  // Validate file up to 800 MB
-  const handleFileSelect = (e) => {
-    setErrorMsg('');
-    const file = e.target.files?.[0];
-    if (!file) return;
-
-    if (file.size > MAX_FILE_BYTES) {
-      setErrorMsg(`File is ${(file.size / (1024 * 1024)).toFixed(1)} MB. Maximum limit is ${MAX_FILE_SIZE_MB} MB.`);
-      return;
-    }
-    setVideoFile(file);
-    setClips([]);
-  };
-
-  // Extract lightweight 32kbps mono MP3 audio proxy (~10-15 MB even for 800 MB videos)
-  const extractAudioProxy = async (ffmpeg, inputPath) => {
-    setStatusText('Extracting ultra-light audio proxy for fast AI analysis...');
-    setProgress(12);
-
-    await ffmpeg.exec([
-      '-i', inputPath,
-      '-vn',
-      '-ac', '1',
-      '-ar', '16000',
-      '-b:a', '32k',
-      'proxy_audio.mp3',
-    ]);
-
-    const audioData = await ffmpeg.readFile('proxy_audio.mp3');
-    await ffmpeg.deleteFile('proxy_audio.mp3');
-    return new Blob([audioData.buffer], { type: 'audio/mpeg' });
-  };
-
-  // Analyze audio proxy with Gemini Flash Lite to find viral hooks, timestamps & 1-2 word captions
-  const analyzeWithGemini = async (audioBlob, videoDurationSec) => {
-    setStatusText('AI scanning hooks, viral moments & word-by-word captions...');
-    setProgress(28);
-
-    const ai = new GoogleGenAI({ apiKey: apiKey.trim() });
-    const uploadedFile = await ai.files.upload({
-      file: audioBlob,
-      config: { mimeType: 'audio/mpeg' },
-    });
-
-    const [minDur, maxDur] = durationRange.split('-').map(Number);
-
-    const prompt = `Analyze this audio track (total video duration: ${Math.floor(videoDurationSec)} seconds) and extract the top ${clipCount} most engaging, viral short-form video segments.
-Rules:
-1. Each clip duration MUST be between ${minDur} and ${maxDur} seconds, and endTime must not exceed ${Math.floor(videoDurationSec)}.
-2. Provide a catchy viral title and virality score (1-100).
-3. Break down the exact spoken words inside each clip into rapid 1-to-2 word caption chunks with exact startOffset and endOffset (in seconds relative to the clip start, starting at 0.0).
-4. Estimate horizontal speaker focus offset ("subjectOffsetRatio" from 0.25 to 0.75, default 0.5 for center).`;
-
-    const response = await ai.models.generateContent({
-      model: 'gemini-3.5-flash-lite',
-      contents: [
-        createPartFromUri(uploadedFile.uri, uploadedFile.mimeType),
-        prompt,
-      ],
-      config: {
-        responseMimeType: 'application/json',
-        responseSchema: {
-          type: Type.ARRAY,
-          items: {
-            type: Type.OBJECT,
-            properties: {
-              title: { type: Type.STRING },
-              score: { type: Type.NUMBER },
-              startTime: { type: Type.NUMBER },
-              endTime: { type: Type.NUMBER },
-              subjectOffsetRatio: { type: Type.NUMBER },
-              captions: {
-                type: Type.ARRAY,
-                items: {
-                  type: Type.OBJECT,
-                  properties: {
-                    text: { type: Type.STRING },
-                    startOffset: { type: Type.NUMBER },
-                    endOffset: { type: Type.NUMBER },
-                  },
-                  required: ['text', 'startOffset', 'endOffset'],
-                },
-              },
-            },
-            required: ['title', 'score', 'startTime', 'endTime', 'captions'],
-          },
-        },
-      },
-    });
-
-    // Clean up remote file on Gemini servers
-    try {
-      await ai.files.delete({ name: uploadedFile.name });
-    } catch (_) {}
-
-    return JSON.parse(response.text);
-  };
-
-  // Get exact video duration via lightweight HTML5 video metadata
   const getVideoDuration = (file) =>
     new Promise((resolve) => {
       const tempVideo = document.createElement('video');
@@ -223,10 +50,24 @@ Rules:
       tempVideo.src = URL.createObjectURL(file);
     });
 
-  // Main high-speed processing pipeline
+  const handleFileSelect = async (e) => {
+    setErrorMsg('');
+    const file = e.target.files?.[0];
+    if (!file) return;
+
+    if (file.size > MAX_FILE_BYTES) {
+      setErrorMsg(`File is ${(file.size / (1024 * 1024)).toFixed(1)} MB. Maximum limit is ${MAX_FILE_SIZE_MB} MB.`);
+      return;
+    }
+    setVideoFile(file);
+    setClips([]);
+    const dur = await getVideoDuration(file);
+    setVideoDuration(dur);
+  };
+
   const handleGenerateClips = async () => {
     if (!apiKey.trim()) {
-      setErrorMsg('Please paste your Google AI Studio API key first.');
+      setErrorMsg('Please paste your Google AI Studio API key first (or sign in when Pro Hosted Credits launch).');
       return;
     }
     if (!videoFile) {
@@ -243,10 +84,8 @@ Rules:
     const mountDir = '/worker_input';
 
     try {
-      const videoDuration = await getVideoDuration(videoFile);
-      ffmpeg = await loadFFmpeg();
+      ffmpeg = await getFFmpegInstance(setStatusText);
 
-      // Mount 800 MB file directly via WORKERFS (0 MB copied into JS RAM!)
       setStatusText(`Mounting ${(videoFile.size / (1024 * 1024)).toFixed(1)} MB video via zero-RAM stream...`);
       try {
         await ffmpeg.createDir(mountDir);
@@ -255,78 +94,56 @@ Rules:
 
       const inputPath = `${mountDir}/${videoFile.name}`;
 
-      // Step 1: Extract lightweight audio proxy & analyze with Gemini
+      setStatusText('Extracting ultra-light audio proxy for fast AI analysis...');
+      setProgress(15);
       const audioProxyBlob = await extractAudioProxy(ffmpeg, inputPath);
-      const detectedClips = await analyzeWithGemini(audioProxyBlob, videoDuration);
 
-      if (!detectedClips || detectedClips.length === 0) {
+      setStatusText('AI scanning hooks, viral moments & word-by-word captions...');
+      setProgress(30);
+      const detectedClips = await analyzeAudioWithBYOK({
+        apiKey,
+        audioBlob: audioProxyBlob,
+        videoDurationSec: videoDuration,
+        clipCount,
+        durationRange,
+      });
+
+      if (!detectedClips.length) {
         throw new Error('AI could not detect valid segments. Try a video with clear speech.');
       }
 
-      // Step 2: Render each clip with pre-input seeking (-ss before -i) & ultrafast preset
-      const { width: targetW, height: targetH } = RESOLUTIONS[resolution];
-      const generatedResults = [];
+      setClips(detectedClips);
+      const updatedList = [...detectedClips];
 
-      for (let i = 0; i < detectedClips.length; i++) {
-        const clip = detectedClips[i];
-        const clipDuration = Math.max(5, Math.min(25, clip.endTime - clip.startTime));
-        const pct = 40 + Math.round(((i + 1) / detectedClips.length) * 58);
-
-        setStatusText(`Rendering clip ${i + 1} of ${detectedClips.length}: "${clip.title}"...`);
+      for (let i = 0; i < updatedList.length; i++) {
+        const currentClip = updatedList[i];
+        const pct = 42 + Math.round(((i + 1) / updatedList.length) * 56);
+        setStatusText(`Burning captions into clip ${i + 1} of ${updatedList.length}...`);
         setProgress(pct);
 
-        // Build video filter chain
-        const filters = [];
-        if (verticalCrop) {
-          const ratio = subjectCentered ? Math.max(0.2, Math.min(0.8, clip.subjectOffsetRatio || 0.5)) : 0.5;
-          filters.push(`crop=ih*9/16:ih:(iw-ih*9/16)*${ratio.toFixed(2)}:0`);
-        }
-        filters.push(`scale=${targetW}:${targetH}:flags=fast_bilinear`);
-
-        // Build audio filter chain (voice clarity + noise reduction)
-        const audioFilters = clearVoice
-          ? ['-af', 'highpass=f=85,lowpass=f=8000,afftdn=nf=-22,loudnorm=I=-16:TP=-1.5:LRA=11']
-          : [];
-
-        const outputName = `veloclip_${i + 1}.mp4`;
-
-        await ffmpeg.exec([
-          '-ss', clip.startTime.toFixed(2), // Pre-input seek = instant jump even at 700 MB mark!
-          '-t', clipDuration.toFixed(2),
-          '-i', inputPath,
-          '-vf', filters.join(','),
-          ...audioFilters,
-          '-c:v', 'libx264',
-          '-preset', 'ultrafast', // 5x-8x faster WebAssembly encoding
-          '-crf', '23',
-          '-pix_fmt', 'yuv420p',
-          '-c:a', 'aac',
-          '-b:a', '128k',
-          '-movflags', '+faststart',
-          outputName,
-        ]);
-
-        const renderedData = await ffmpeg.readFile(outputName);
-        const blobUrl = URL.createObjectURL(new Blob([renderedData.buffer], { type: 'video/mp4' }));
-
-        // Free virtual memory immediately after creating Blob URL
-        await ffmpeg.deleteFile(outputName);
-
-        generatedResults.push({
-          id: i + 1,
-          title: clip.title,
-          score: clip.score || 92,
-          startTime: clip.startTime.toFixed(1),
-          endTime: (clip.startTime + clipDuration).toFixed(1),
-          duration: clipDuration.toFixed(1),
-          captions: wordCaptions ? clip.captions : [],
-          url: blobUrl,
+        const rendered = await renderSingleClip({
+          ffmpeg,
+          inputPath,
+          clip: currentClip,
+          videoDuration,
+          resolution,
+          verticalCrop,
+          subjectCentered,
+          clearVoice,
+          wordCaptions,
+          captionTheme,
+          includeWatermark: planTier === 'free',
         });
 
-        setClips([...generatedResults]);
+        updatedList[i] = {
+          ...currentClip,
+          url: rendered.url,
+          duration: rendered.duration,
+        };
+        setClips([...updatedList]);
       }
 
-      setStatusText(`Completed! ${generatedResults.length} HD clips ready.`);
+      setStatusText(`Completed! ${updatedList.length} HD clips ready.`);
       setProgress(100);
     } catch (err) {
       console.error(err);
@@ -341,28 +158,108 @@ Rules:
     }
   };
 
-  const activeTheme = CAPTION_STYLES[captionTheme];
+  const handleUpdateClip = (clipId, patch) => {
+    setClips((prev) => prev.map((c) => (c.id === clipId ? { ...c, ...patch } : c)));
+  };
+
+  const handleReRenderClip = async (targetClip) => {
+    if (!videoFile) return;
+    handleUpdateClip(targetClip.id, { isRendering: true });
+
+    let ffmpeg = null;
+    const mountDir = '/worker_input';
+
+    try {
+      ffmpeg = await getFFmpegInstance();
+      try {
+        await ffmpeg.createDir(mountDir);
+      } catch (_) {}
+      await ffmpeg.mount('WORKERFS', { files: [videoFile] }, mountDir);
+
+      const inputPath = `${mountDir}/${videoFile.name}`;
+      const rendered = await renderSingleClip({
+        ffmpeg,
+        inputPath,
+        clip: targetClip,
+        videoDuration,
+        resolution,
+        verticalCrop,
+        subjectCentered,
+        clearVoice,
+        wordCaptions,
+        captionTheme,
+        includeWatermark: planTier === 'free',
+      });
+
+      handleUpdateClip(targetClip.id, {
+        url: rendered.url,
+        duration: rendered.duration,
+        isRendering: false,
+      });
+    } catch (err) {
+      setErrorMsg(err.message || 'Re-render failed.');
+      handleUpdateClip(targetClip.id, { isRendering: false });
+    } finally {
+      if (ffmpeg) {
+        try {
+          await ffmpeg.unmount(mountDir);
+        } catch (_) {}
+      }
+    }
+  };
 
   return (
     <div className="min-h-screen bg-[#09090f] text-slate-100 px-4 py-6 md:py-10 font-sans">
-      <div className="max-w-4xl mx-auto space-y-6">
-        {/* Header */}
+      <div className="max-w-5xl mx-auto space-y-6">
+        {/* Top SaaS Bar */}
+        <nav className="flex flex-wrap items-center justify-between gap-3 bg-slate-900/70 border border-slate-800/80 rounded-2xl px-4 py-3">
+          <div className="flex items-center gap-2">
+            <span className="text-lg font-black bg-gradient-to-r from-indigo-400 to-pink-400 bg-clip-text text-transparent">
+              VeloClip
+            </span>
+            <span className="text-[11px] px-2 py-0.5 rounded-full bg-emerald-500/10 text-emerald-300 border border-emerald-500/30">
+              Studio v2.0
+            </span>
+          </div>
+
+          <div className="flex items-center gap-2 text-xs">
+            <span className="hidden sm:inline-flex items-center gap-1 text-slate-400 mr-2">
+              <ShieldCheck className="w-3.5 h-3.5 text-emerald-400" /> Local Zero-Upload Engine
+            </span>
+            <button
+              type="button"
+              onClick={() => setPlanTier(planTier === 'free' ? 'pro' : 'free')}
+              className={`px-3 py-1.5 rounded-xl font-semibold inline-flex items-center gap-1.5 border transition ${
+                planTier === 'pro'
+                  ? 'bg-amber-500/20 border-amber-400 text-amber-200'
+                  : 'bg-indigo-600 hover:bg-indigo-500 border-indigo-500 text-white'
+              }`}
+            >
+              <Crown className="w-3.5 h-3.5" />
+              {planTier === 'pro' ? 'Pro Mode (No Watermark)' : 'Free BYOK Mode'}
+            </button>
+          </div>
+        </nav>
+
+        {/* Hero Header */}
         <header className="text-center space-y-2">
           <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-indigo-500/10 border border-indigo-500/30 text-indigo-300 text-xs font-medium">
-            ⚡ Multi-Threaded 800 MB Engine • Browser-Side 1080p AI Studio
+            <Zap className="w-3.5 h-3.5" /> Multi-Threaded 800 MB Engine • Editable Burned-In Captions
           </div>
           <h1 className="text-3xl md:text-5xl font-extrabold tracking-tight bg-gradient-to-r from-indigo-400 via-purple-400 to-pink-400 bg-clip-text text-transparent">
-            VeloClip
+            Turn Long Videos into Viral Shorts
           </h1>
-          <p className="text-slate-400 text-sm md:text-base max-w-xl mx-auto">
-            Turn long videos (up to 800 MB) into subject-centered 9:16 TikToks, Reels & Shorts with crystal-clear voice and word-by-word captions.
+          <p className="text-slate-400 text-sm md:text-base max-w-2xl mx-auto">
+            Subject-centered 9:16 TikToks, Reels & Shorts with denoised audio and editable burned-in word-by-word captions—processed privately in your browser.
           </p>
         </header>
 
         {/* API Key Bar */}
         <section className="bg-slate-900/80 border border-slate-800 rounded-2xl p-4 md:p-5 space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <label className="text-sm font-semibold text-slate-200">🔑 Use Your Own Google AI Studio API Key</label>
+            <label className="text-sm font-semibold text-slate-200 inline-flex items-center gap-1.5">
+              <Key className="w-4 h-4 text-indigo-400" /> Google AI Studio API Key (Free BYOK Mode)
+            </label>
             <a
               href="https://aistudio.google.com/apikey"
               target="_blank"
@@ -376,7 +273,7 @@ Rules:
             type="password"
             value={apiKey}
             onChange={(e) => setApiKey(e.target.value)}
-            placeholder="Paste your AIza... Gemini API key here (saved locally in your browser)"
+            placeholder="Paste your AIza... Gemini API key here (stored locally in your browser only)"
             className="w-full bg-slate-950 border border-slate-700 rounded-xl px-4 py-2.5 text-sm text-slate-100 focus:outline-none focus:border-indigo-500"
           />
         </section>
@@ -384,16 +281,16 @@ Rules:
         {/* Controls Grid */}
         <section className="bg-slate-900/80 border border-slate-800 rounded-2xl p-4 md:p-6 space-y-5">
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
-            {/* Video Upload up to 800 MB */}
             <label className="cursor-pointer bg-slate-950 hover:bg-slate-900 border border-dashed border-indigo-500/50 rounded-xl p-3.5 flex flex-col justify-between transition">
-              <span className="text-xs font-semibold text-indigo-300">1. Select Video (Max 800 MB)</span>
+              <span className="text-xs font-semibold text-indigo-300 inline-flex items-center gap-1">
+                <Upload className="w-3.5 h-3.5" /> 1. Select Video (Max 800 MB)
+              </span>
               <span className="text-xs text-slate-400 truncate mt-1">
-                {videoFile ? `${videoFile.name} (${(videoFile.size / (1024 * 1024)).toFixed(1)} MB)` : 'Tap to choose MP4 / MOV'}
+                {videoFile ? `${videoFile.name} (${(videoFile.size / (1024 * 1024)).toFixed(1)} MB)` : 'Choose MP4 / MOV / WebM'}
               </span>
               <input type="file" accept="video/mp4,video/quicktime,video/webm" onChange={handleFileSelect} className="hidden" />
             </label>
 
-            {/* Clip Count (1-20) */}
             <div className="bg-slate-950 border border-slate-800 rounded-xl p-3.5 space-y-1.5">
               <label className="text-xs font-semibold text-amber-300">2. Clips (1–20)</label>
               <select
@@ -407,7 +304,6 @@ Rules:
               </select>
             </div>
 
-            {/* Duration (12s-22s) */}
             <div className="bg-slate-950 border border-slate-800 rounded-xl p-3.5 space-y-1.5">
               <label className="text-xs font-semibold text-emerald-300">3. Duration (12s–22s)</label>
               <select
@@ -421,7 +317,6 @@ Rules:
               </select>
             </div>
 
-            {/* Output Quality */}
             <div className="bg-slate-950 border border-slate-800 rounded-xl p-3.5 space-y-1.5">
               <label className="text-xs font-semibold text-cyan-300">4. Quality (360p–1080p)</label>
               <select
@@ -436,7 +331,6 @@ Rules:
             </div>
           </div>
 
-          {/* Feature Toggles */}
           <div className="grid grid-cols-2 md:grid-cols-4 gap-3 text-xs">
             <label className="flex items-center gap-2 bg-slate-950 border border-slate-800 rounded-xl p-3 cursor-pointer">
               <input type="checkbox" checked={verticalCrop} onChange={(e) => setVerticalCrop(e.target.checked)} className="accent-indigo-500" />
@@ -456,7 +350,6 @@ Rules:
             </label>
           </div>
 
-          {/* Caption Style Selector */}
           <div className="flex flex-wrap items-center gap-2 text-xs">
             <span className="text-slate-400 font-medium mr-1">Caption Style:</span>
             {Object.entries(CAPTION_STYLES).map(([key, theme]) => (
@@ -475,14 +368,12 @@ Rules:
             ))}
           </div>
 
-          {/* Error Banner */}
           {errorMsg && (
             <div className="p-3 rounded-xl bg-red-500/10 border border-red-500/40 text-red-300 text-xs">
               ⚠️ {errorMsg}
             </div>
           )}
 
-          {/* Progress Bar */}
           {isProcessing && (
             <div className="space-y-2">
               <div className="flex justify-between text-xs text-indigo-300">
@@ -498,29 +389,33 @@ Rules:
             </div>
           )}
 
-          {/* Action Button */}
           <button
             type="button"
             onClick={handleGenerateClips}
             disabled={isProcessing}
-            className="w-full py-3.5 rounded-xl font-bold text-sm md:text-base bg-gradient-to-r from-indigo-600 via-purple-600 to-pink-600 hover:opacity-95 disabled:opacity-50 transition shadow-lg shadow-indigo-500/20"
+            className="w-full py-3.5 rounded-xl font-bold text-sm md:text-base bg-gradient-to-r from-indigo-600 via-purple-600 to-pink-600 hover:opacity-95 disabled:opacity-50 transition shadow-lg shadow-indigo-500/20 flex items-center justify-center gap-2"
           >
-            {isProcessing ? '⚡ Turbo Processing Video...' : '🚀 Generate Viral Clips'}
+            <Sparkles className="w-4 h-4" />
+            {isProcessing ? 'Turbo Processing Video...' : 'Generate Viral Clips'}
           </button>
         </section>
 
-        {/* Rendered Clips Grid */}
         {clips.length > 0 && (
           <section className="space-y-4">
-            <h2 className="text-lg font-bold text-slate-100">🎬 Ready Viral Clips ({clips.length})</h2>
+            <div className="flex items-center justify-between">
+              <h2 className="text-lg font-bold text-slate-100">🎬 Ready Viral Clips ({clips.length})</h2>
+              <span className="text-xs text-slate-400">
+                {planTier === 'free' ? 'Free Tier: Subtle VELOCLIP watermark applied' : 'Pro Tier: Watermark-free HD export'}
+              </span>
+            </div>
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
               {clips.map((clip) => (
                 <ClipCard
                   key={clip.id}
                   clip={clip}
                   resolution={resolution}
-                  wordCaptions={wordCaptions}
-                  activeTheme={activeTheme}
+                  onUpdateClip={handleUpdateClip}
+                  onReRenderClip={handleReRenderClip}
                 />
               ))}
             </div>
