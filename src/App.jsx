@@ -21,7 +21,7 @@ import {
   extractAudioProxy,
   renderSingleClip,
 } from './services/ffmpegEngine';
-import { analyzeAudioWithBYOK } from './services/aiAnalyzer';
+import { analyzeAudioWithBYOK, analyzeAudioWithProBackend } from './services/aiAnalyzer';
 import { supabase } from './services/supabaseClient';
 import ClipCard from './components/ClipCard';
 
@@ -61,11 +61,13 @@ export default function App() {
   const [clips, setClips] = useState([]);
   const [errorMsg, setErrorMsg] = useState('');
 
+  const isProActive = Boolean(user && planTier === 'pro' && (credits ?? 0) > 0);
+
   useEffect(() => {
     localStorage.setItem('veloclip_gemini_key', apiKey.trim());
   }, [apiKey]);
 
-// Fetch user's profile & credits from Supabase
+  // Fetch user's profile & credits from Supabase
   const loadUserProfileAndCredits = async (userId) => {
     if (!userId) {
       setCredits(null);
@@ -248,8 +250,8 @@ export default function App() {
   };
 
   const handleGenerateClips = async () => {
-    if (!apiKey.trim()) {
-      setErrorMsg('Please paste your Google AI Studio API key first.');
+    if (!isProActive && !apiKey.trim()) {
+      setErrorMsg('Please paste your Google AI Studio API key first (or sign in with Pro credits).');
       return;
     }
     if (!videoFile) {
@@ -286,13 +288,21 @@ export default function App() {
 
       setStatusText('AI scanning hooks, viral moments & word-by-word captions...');
       setProgress(30);
-      const detectedClips = await analyzeAudioWithBYOK({
-        apiKey,
-        audioBlob: audioProxyBlob,
-        videoDurationSec: videoDuration,
-        clipCount,
-        durationRange,
-      });
+
+      const detectedClips = isProActive
+        ? await analyzeAudioWithProBackend({
+            audioBlob: audioProxyBlob,
+            videoDurationSec: videoDuration,
+            clipCount,
+            durationRange,
+          })
+        : await analyzeAudioWithBYOK({
+            apiKey,
+            audioBlob: audioProxyBlob,
+            videoDurationSec: videoDuration,
+            clipCount,
+            durationRange,
+          });
 
       if (!detectedClips.length) {
         throw new Error('AI could not detect valid segments. Try a video with clear speech.');
@@ -300,7 +310,7 @@ export default function App() {
 
       setClips(detectedClips);
       const updatedList = [...detectedClips];
-      const useWatermark = !(user && planTier === 'pro' && (credits ?? 0) > 0);
+      const useWatermark = !isProActive;
 
       for (let i = 0; i < updatedList.length; i++) {
         const currentClip = updatedList[i];
@@ -331,7 +341,7 @@ export default function App() {
       }
 
       // Deduct 1 credit if signed in and using Pro watermark-free mode
-      if (user && planTier === 'pro' && (credits ?? 0) > 0) {
+      if (isProActive) {
         await deductUserCredits(
           CREDITS_PER_GENERATION,
           `Generated ${updatedList.length} clips (${resolution})`
@@ -363,7 +373,7 @@ export default function App() {
 
     let ffmpeg = null;
     const mountDir = '/worker_input';
-    const useWatermark = !(user && planTier === 'pro' && (credits ?? 0) > 0);
+    const useWatermark = !isProActive;
 
     try {
       ffmpeg = await getFFmpegInstance();
@@ -505,29 +515,31 @@ export default function App() {
           </p>
         </header>
 
-        {/* API Key Bar */}
-        <section className="bg-slate-900/80 border border-slate-800 rounded-2xl p-4 md:p-5 space-y-3">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <label className="text-sm font-semibold text-slate-200 inline-flex items-center gap-1.5">
-              <Key className="w-4 h-4 text-indigo-400" /> Google AI Studio API Key (Free BYOK Mode)
-            </label>
-            <a
-              href="https://aistudio.google.com/apikey"
-              target="_blank"
-              rel="noreferrer"
-              className="text-xs px-2.5 py-1 rounded-lg bg-indigo-600/20 text-indigo-300 hover:bg-indigo-600/30 border border-indigo-500/30"
-            >
-              Get a free API key ↗
-            </a>
-          </div>
-          <input
-            type="password"
-            value={apiKey}
-            onChange={(e) => setApiKey(e.target.value)}
-            placeholder="Paste your AIza... Gemini API key here (stored locally in your browser only)"
-            className="w-full bg-slate-950 border border-slate-700 rounded-xl px-4 py-2.5 text-sm text-slate-100 focus:outline-none focus:border-indigo-500"
-          />
-        </section>
+        {/* API Key Bar (Hidden automatically when signed in with Pro credits) */}
+        {!isProActive && (
+          <section className="bg-slate-900/80 border border-slate-800 rounded-2xl p-4 md:p-5 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <label className="text-sm font-semibold text-slate-200 inline-flex items-center gap-1.5">
+                <Key className="w-4 h-4 text-indigo-400" /> Google AI Studio API Key (Free BYOK Mode)
+              </label>
+              <a
+                href="https://aistudio.google.com/apikey"
+                target="_blank"
+                rel="noreferrer"
+                className="text-xs px-2.5 py-1 rounded-lg bg-indigo-600/20 text-indigo-300 hover:bg-indigo-600/30 border border-indigo-500/30"
+              >
+                Get a free API key ↗
+              </a>
+            </div>
+            <input
+              type="password"
+              value={apiKey}
+              onChange={(e) => setApiKey(e.target.value)}
+              placeholder="Paste your AIza... Gemini API key here (stored locally in your browser only)"
+              className="w-full bg-slate-950 border border-slate-700 rounded-xl px-4 py-2.5 text-sm text-slate-100 focus:outline-none focus:border-indigo-500"
+            />
+          </section>
+        )}
 
         {/* Controls Grid */}
         <section className="bg-slate-900/80 border border-slate-800 rounded-2xl p-4 md:p-6 space-y-5">
@@ -649,7 +661,7 @@ export default function App() {
             <Sparkles className="w-4 h-4" />
             {isProcessing
               ? 'Turbo Processing Video...'
-              : user && planTier === 'pro'
+              : isProActive
               ? `Generate Viral Clips (1 Credit • No Watermark)`
               : 'Generate Viral Clips (Free BYOK)'}
           </button>
@@ -660,7 +672,7 @@ export default function App() {
             <div className="flex items-center justify-between">
               <h2 className="text-lg font-bold text-slate-100">🎬 Ready Viral Clips ({clips.length})</h2>
               <span className="text-xs text-slate-400">
-                {user && planTier === 'pro'
+                {isProActive
                   ? 'Pro Tier: Watermark-free HD export'
                   : 'Free Tier: Subtle VELOCLIP watermark applied'}
               </span>
@@ -807,5 +819,3 @@ export default function App() {
     </div>
   );
 }
-//cd ai-video-clipper
-//npm run dev
