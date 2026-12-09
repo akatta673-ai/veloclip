@@ -13,12 +13,21 @@ function blobToBase64(blob) {
   });
 }
 
-export async function analyzeAudioWithProBackend({ audioBlob, videoDurationSec, clipCount, durationRange }) {
+export async function analyzeAudioWithProBackend({
+  accessToken,
+  audioBlob,
+  videoDurationSec,
+  clipCount,
+  durationRange,
+}) {
   const audioBase64 = await blobToBase64(audioBlob);
 
   const response = await fetch('/api/analyze', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${accessToken}`,
+    },
     body: JSON.stringify({
       audioBase64,
       mimeType: audioBlob.type || 'audio/mpeg',
@@ -33,7 +42,10 @@ export async function analyzeAudioWithProBackend({ audioBlob, videoDurationSec, 
     throw new Error(data.error || 'Pro AI analysis failed on server');
   }
 
-  return normalizeClipSegments(data.clips, videoDurationSec);
+  return {
+    clips: normalizeClipSegments(data.clips, videoDurationSec),
+    creditsRemaining: typeof data.creditsRemaining === 'number' ? data.creditsRemaining : null,
+  };
 }
 
 export async function analyzeAudioWithBYOK({ apiKey, audioBlob, videoDurationSec, clipCount, durationRange }) {
