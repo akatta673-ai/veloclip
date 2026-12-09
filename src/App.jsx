@@ -46,7 +46,6 @@ export default function App() {
   // Auth & Credits State
   const [user, setUser] = useState(null);
   const [credits, setCredits] = useState(null);
-  const [creditColumn, setCreditColumn] = useState('credits');
   const [authModalOpen, setAuthModalOpen] = useState(false);
   const [authMode, setAuthMode] = useState('signin'); // 'signin' | 'signup'
   const [authEmail, setAuthEmail] = useState('');
@@ -85,26 +84,22 @@ export default function App() {
 
       if (profile) {
         if (typeof profile.credits_remaining === 'number') {
-          setCreditColumn('credits_remaining');
           setCredits(profile.credits_remaining);
           if (profile.credits_remaining > 0) setPlanTier('pro');
           return;
         }
         if (typeof profile.credits === 'number') {
-          setCreditColumn('credits');
           setCredits(profile.credits);
           if (profile.credits > 0) setPlanTier('pro');
           return;
         }
         if (typeof profile.credit_balance === 'number') {
-          setCreditColumn('credit_balance');
           setCredits(profile.credit_balance);
           if (profile.credit_balance > 0) setPlanTier('pro');
           return;
         }
       }
 
-      // Fallback: sum ledger entries if profile row has no numeric credit column
       const { data: ledgerRows } = await supabase
         .from('credit_ledger')
         .select('amount, delta, credits')
@@ -199,29 +194,6 @@ export default function App() {
     setPlanTier('free');
   };
 
-  const deductUserCredits = async (amount, reasonText) => {
-    if (!user || typeof credits !== 'number') return;
-    const nextBalance = Math.max(0, credits - amount);
-
-    try {
-      await supabase
-        .from('profiles')
-        .update({ [creditColumn]: nextBalance })
-        .eq('id', user.id);
-
-      await supabase.from('credit_ledger').insert({
-        user_id: user.id,
-        delta: -amount,
-        reason: reasonText,
-      });
-
-      setCredits(nextBalance);
-      if (nextBalance === 0) setPlanTier('free');
-    } catch (err) {
-      console.error('Credit deduction sync warning:', err.message);
-    }
-  };
-
   const getVideoDuration = (file) =>
     new Promise((resolve) => {
       const tempVideo = document.createElement('video');
@@ -289,20 +261,40 @@ export default function App() {
       setStatusText('AI scanning hooks, viral moments & word-by-word captions...');
       setProgress(30);
 
-      const detectedClips = isProActive
-        ? await analyzeAudioWithProBackend({
-            audioBlob: audioProxyBlob,
-            videoDurationSec: videoDuration,
-            clipCount,
-            durationRange,
-          })
-        : await analyzeAudioWithBYOK({
-            apiKey,
-            audioBlob: audioProxyBlob,
-            videoDurationSec: videoDuration,
-            clipCount,
-            durationRange,
-          });
+      let detectedClips = [];
+
+      if (isProActive) {
+        const {
+          data: { session },
+        } = await supabase.auth.getSession();
+
+        if (!session?.access_token) {
+          throw new Error('Session expired. Please sign in again to use Pro credits.');
+        }
+
+        const proResult = await analyzeAudioWithProBackend({
+          accessToken: session.access_token,
+          audioBlob: audioProxyBlob,
+          videoDurationSec: videoDuration,
+          clipCount,
+          durationRange,
+        });
+
+        detectedClips = proResult.clips;
+
+        if (typeof proResult.creditsRemaining === 'number') {
+          setCredits(proResult.creditsRemaining);
+          if (proResult.creditsRemaining === 0) setPlanTier('free');
+        }
+      } else {
+        detectedClips = await analyzeAudioWithBYOK({
+          apiKey,
+          audioBlob: audioProxyBlob,
+          videoDurationSec: videoDuration,
+          clipCount,
+          durationRange,
+        });
+      }
 
       if (!detectedClips.length) {
         throw new Error('AI could not detect valid segments. Try a video with clear speech.');
@@ -338,14 +330,6 @@ export default function App() {
           duration: rendered.duration,
         };
         setClips([...updatedList]);
-      }
-
-      // Deduct 1 credit if signed in and using Pro watermark-free mode
-      if (isProActive) {
-        await deductUserCredits(
-          CREDITS_PER_GENERATION,
-          `Generated ${updatedList.length} clips (${resolution})`
-        );
       }
 
       setStatusText(`Completed! ${updatedList.length} HD clips ready.`);
