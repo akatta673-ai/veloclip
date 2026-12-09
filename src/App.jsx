@@ -13,6 +13,12 @@ import {
   X,
   Mail,
   Lock,
+  Plus,
+  CheckCircle2,
+  Copy,
+  Check,
+  Clock,
+  ShieldAlert,
 } from 'lucide-react';
 import {
   RESOLUTIONS,
@@ -28,6 +34,31 @@ import ClipCard from './components/ClipCard';
 const MAX_FILE_SIZE_MB = 800;
 const MAX_FILE_BYTES = MAX_FILE_SIZE_MB * 1024 * 1024;
 const CREDITS_PER_GENERATION = 1;
+
+const EASYPAISA_NUMBER = import.meta.env.VITE_EASYPAISA_NUMBER || '0345-0000000';
+const JAZZCASH_NUMBER = import.meta.env.VITE_JAZZCASH_NUMBER || '0300-0000000';
+const WALLET_TITLE = import.meta.env.VITE_WALLET_ACCOUNT_TITLE || 'Atta Ullah Khan';
+
+const CREDIT_PACKAGES = [
+  {
+    id: 'starter',
+    title: 'Starter Creator Pack',
+    credits: 50,
+    amountPkr: 950,
+    priceLabel: 'Rs. 950',
+    perClip: 'Rs. 19 / batch',
+    badge: 'Popular',
+  },
+  {
+    id: 'pro',
+    title: 'Pro Studio Pack',
+    credits: 150,
+    amountPkr: 2400,
+    priceLabel: 'Rs. 2,400',
+    perClip: 'Rs. 16 / batch (Save 16%)',
+    badge: 'Best Value',
+  },
+];
 
 export default function App() {
   const [apiKey, setApiKey] = useState(() => localStorage.getItem('veloclip_gemini_key') || '');
@@ -54,6 +85,24 @@ export default function App() {
   const [authLoading, setAuthLoading] = useState(false);
   const [authFeedback, setAuthFeedback] = useState('');
 
+  // Easypaisa / JazzCash Top-Up Modal State
+  const [buyModalOpen, setBuyModalOpen] = useState(false);
+  const [selectedPackId, setSelectedPackId] = useState('starter');
+  const [walletMethod, setWalletMethod] = useState('easypaisa'); // 'easypaisa' | 'jazzcash'
+  const [senderPhone, setSenderPhone] = useState('');
+  const [transactionId, setTransactionId] = useState('');
+  const [submittingTid, setSubmittingTid] = useState(false);
+  const [tidFeedback, setTidFeedback] = useState('');
+  const [copiedWallet, setCopiedWallet] = useState('');
+  const [myRequests, setMyRequests] = useState([]);
+
+  // Admin Approval Modal State
+  const [adminModalOpen, setAdminModalOpen] = useState(false);
+  const [adminPin, setAdminPin] = useState('');
+  const [adminRequests, setAdminRequests] = useState([]);
+  const [adminLoading, setAdminLoading] = useState(false);
+  const [adminError, setAdminError] = useState('');
+
   const [isProcessing, setIsProcessing] = useState(false);
   const [statusText, setStatusText] = useState('');
   const [progress, setProgress] = useState(0);
@@ -61,10 +110,27 @@ export default function App() {
   const [errorMsg, setErrorMsg] = useState('');
 
   const isProActive = Boolean(user && planTier === 'pro' && (credits ?? 0) > 0);
+  const selectedPack = CREDIT_PACKAGES.find((p) => p.id === selectedPackId) || CREDIT_PACKAGES[0];
 
   useEffect(() => {
     localStorage.setItem('veloclip_gemini_key', apiKey.trim());
   }, [apiKey]);
+
+  const loadUserPaymentRequests = async (userId) => {
+    if (!userId) {
+      setMyRequests([]);
+      return;
+    }
+    try {
+      const { data } = await supabase
+        .from('payment_requests')
+        .select('*')
+        .eq('user_id', userId)
+        .order('created_at', { ascending: false })
+        .limit(5);
+      setMyRequests(data || []);
+    } catch (_) {}
+  };
 
   // Fetch user's profile & credits from Supabase
   const loadUserProfileAndCredits = async (userId) => {
@@ -72,6 +138,8 @@ export default function App() {
       setCredits(null);
       return;
     }
+
+    loadUserPaymentRequests(userId);
 
     try {
       const { data: profile, error } = await supabase
@@ -139,11 +207,106 @@ export default function App() {
       } else {
         setCredits(null);
         setPlanTier('free');
+        setMyRequests([]);
       }
     });
 
     return () => subscription.unsubscribe();
   }, []);
+
+  const handleCopyWallet = (label, value) => {
+    navigator.clipboard.writeText(value);
+    setCopiedWallet(label);
+    setTimeout(() => setCopiedWallet(''), 2000);
+  };
+
+  const handleSubmitPaymentTid = async (e) => {
+    e.preventDefault();
+    if (!user) return;
+    setSubmittingTid(true);
+    setTidFeedback('');
+
+    try {
+      const cleanTid = transactionId.trim();
+      const cleanPhone = senderPhone.trim();
+
+      if (cleanTid.length < 6) {
+        throw new Error('Please enter a valid Easypaisa / JazzCash Transaction ID (TID).');
+      }
+
+      const { error } = await supabase.from('payment_requests').insert({
+        user_id: user.id,
+        user_email: user.email,
+        pack_id: selectedPack.id,
+        credits: selectedPack.credits,
+        amount_pkr: selectedPack.amountPkr,
+        payment_method: walletMethod,
+        sender_phone: cleanPhone,
+        transaction_id: cleanTid,
+      });
+
+      if (error) {
+        if (error.code === '23505') {
+          throw new Error('This Transaction ID (TID) has already been submitted.');
+        }
+        throw error;
+      }
+
+      setTransactionId('');
+      setTidFeedback(
+        `Submitted! Your ${selectedPack.credits}-credit top-up (TID: ${cleanTid}) is queued for verification (usually within 15–30 mins).`
+      );
+      loadUserPaymentRequests(user.id);
+    } catch (err) {
+      setTidFeedback(`⚠️ ${err.message || 'Could not submit payment request.'}`);
+    } finally {
+      setSubmittingTid(false);
+    }
+  };
+
+  const handleLoadAdminRequests = async (e) => {
+    if (e) e.preventDefault();
+    setAdminLoading(true);
+    setAdminError('');
+
+    try {
+      const res = await fetch('/api/admin-payments', {
+        headers: { 'x-admin-pin': adminPin.trim() },
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Failed to authenticate admin');
+      setAdminRequests(data.requests || []);
+    } catch (err) {
+      setAdminError(err.message);
+    } finally {
+      setAdminLoading(false);
+    }
+  };
+
+  const handleAdminAction = async (requestId, action) => {
+    setAdminLoading(true);
+    setAdminError('');
+
+    try {
+      const res = await fetch('/api/admin-payments', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-admin-pin': adminPin.trim(),
+        },
+        body: JSON.stringify({ requestId, action }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Action failed');
+
+      await handleLoadAdminRequests();
+      if (user) loadUserProfileAndCredits(user.id);
+    } catch (err) {
+      setAdminError(err.message);
+    } finally {
+      setAdminLoading(false);
+    }
+  };
 
   const handleAuthSubmit = async (e) => {
     e.preventDefault();
@@ -231,7 +394,7 @@ export default function App() {
       return;
     }
     if (user && planTier === 'pro' && typeof credits === 'number' && credits < CREDITS_PER_GENERATION) {
-      setErrorMsg('You have 0 Pro credits remaining. Switch to Free BYOK Mode or top up credits.');
+      setBuyModalOpen(true);
       return;
     }
 
@@ -406,7 +569,8 @@ export default function App() {
       return;
     }
     if (planTier === 'free' && (credits ?? 0) <= 0) {
-      setErrorMsg('You have 0 credits left. Running in Free BYOK Mode.');
+      setTidFeedback('');
+      setBuyModalOpen(true);
       return;
     }
     setPlanTier(planTier === 'free' ? 'pro' : 'free');
@@ -433,10 +597,19 @@ export default function App() {
 
             {user ? (
               <>
-                <div className="px-3 py-1.5 rounded-xl bg-amber-500/15 border border-amber-400/40 text-amber-200 font-semibold inline-flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setTidFeedback('');
+                    setBuyModalOpen(true);
+                  }}
+                  title="Top up credits via Easypaisa or JazzCash"
+                  className="px-3 py-1.5 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 border border-amber-400/40 text-amber-200 font-semibold inline-flex items-center gap-1.5 transition"
+                >
                   <Coins className="w-3.5 h-3.5 text-amber-400" />
                   <span>{credits !== null ? `${credits} Credits` : '...'}</span>
-                </div>
+                  <Plus className="w-3 h-3 text-amber-300" />
+                </button>
 
                 <button
                   type="button"
@@ -449,6 +622,15 @@ export default function App() {
                 >
                   <Crown className="w-3.5 h-3.5" />
                   {planTier === 'pro' ? 'Pro Mode (No Watermark)' : 'Free BYOK Mode'}
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setAdminModalOpen(true)}
+                  title="Admin Payment Verification"
+                  className="p-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-400 hover:text-amber-300"
+                >
+                  <ShieldAlert className="w-3.5 h-3.5" />
                 </button>
 
                 <button
@@ -675,6 +857,284 @@ export default function App() {
           </section>
         )}
       </div>
+
+      {/* Easypaisa / JazzCash Top-Up Modal */}
+      {buyModalOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-sm px-4 overflow-y-auto py-6">
+          <div className="w-full max-w-lg bg-slate-900 border border-slate-800 rounded-2xl p-5 md:p-6 space-y-4 shadow-2xl">
+            <div className="flex items-center justify-between">
+              <div>
+                <h3 className="text-lg font-bold text-white inline-flex items-center gap-2">
+                  <Coins className="w-5 h-5 text-amber-400" /> Top Up Credits (Easypaisa / JazzCash)
+                </h3>
+                <p className="text-xs text-slate-400 mt-0.5">
+                  Send payment to either wallet below and enter your Transaction ID (TID).
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setBuyModalOpen(false)}
+                className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {/* Step 1: Select Pack */}
+            <div className="grid grid-cols-2 gap-2.5">
+              {CREDIT_PACKAGES.map((pack) => (
+                <button
+                  key={pack.id}
+                  type="button"
+                  onClick={() => setSelectedPackId(pack.id)}
+                  className={`text-left rounded-xl p-3 border transition ${
+                    selectedPackId === pack.id
+                      ? 'bg-indigo-600/15 border-indigo-400'
+                      : 'bg-slate-950 border-slate-800 hover:border-slate-700'
+                  }`}
+                >
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-bold text-white">{pack.credits} Credits</span>
+                    <span className="text-[10px] px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300">
+                      {pack.badge}
+                    </span>
+                  </div>
+                  <div className="text-sm font-extrabold text-emerald-400 mt-1">{pack.priceLabel}</div>
+                  <div className="text-[11px] text-slate-400">{pack.perClip}</div>
+                </button>
+              ))}
+            </div>
+
+            {/* Step 2: Wallet Numbers */}
+            <div className="bg-slate-950 border border-slate-800 rounded-xl p-3.5 space-y-2.5 text-xs">
+              <div className="text-slate-400">
+                Account Title: <strong className="text-white">{WALLET_TITLE}</strong> • Amount:{' '}
+                <strong className="text-emerald-400">{selectedPack.priceLabel}</strong>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                <div className="flex items-center justify-between bg-slate-900 border border-emerald-500/30 rounded-lg px-3 py-2">
+                  <div>
+                    <div className="text-[10px] font-bold text-emerald-400 uppercase">Easypaisa</div>
+                    <div className="font-mono text-white font-semibold">{EASYPAISA_NUMBER}</div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => handleCopyWallet('ep', EASYPAISA_NUMBER)}
+                    className="p-1.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-200"
+                  >
+                    {copiedWallet === 'ep' ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
+                  </button>
+                </div>
+
+                <div className="flex items-center justify-between bg-slate-900 border border-rose-500/30 rounded-lg px-3 py-2">
+                  <div>
+                    <div className="text-[10px] font-bold text-rose-400 uppercase">JazzCash</div>
+                    <div className="font-mono text-white font-semibold">{JAZZCASH_NUMBER}</div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => handleCopyWallet('jc', JAZZCASH_NUMBER)}
+                    className="p-1.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-200"
+                  >
+                    {copiedWallet === 'jc' ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            {/* Step 3: Submit TID Form */}
+            <form onSubmit={handleSubmitPaymentTid} className="space-y-3">
+              <div className="grid grid-cols-3 gap-2 text-xs">
+                <button
+                  type="button"
+                  onClick={() => setWalletMethod('easypaisa')}
+                  className={`py-2 rounded-lg font-semibold border ${
+                    walletMethod === 'easypaisa'
+                      ? 'bg-emerald-600/20 border-emerald-400 text-emerald-200'
+                      : 'bg-slate-950 border-slate-800 text-slate-400'
+                  }`}
+                >
+                  Easypaisa
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setWalletMethod('jazzcash')}
+                  className={`py-2 rounded-lg font-semibold border ${
+                    walletMethod === 'jazzcash'
+                      ? 'bg-rose-600/20 border-rose-400 text-rose-200'
+                      : 'bg-slate-950 border-slate-800 text-slate-400'
+                  }`}
+                >
+                  JazzCash
+                </button>
+                <input
+                  type="tel"
+                  required
+                  value={senderPhone}
+                  onChange={(e) => setSenderPhone(e.target.value)}
+                  placeholder="Your 03xx-xxxxxxx"
+                  className="bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-2 text-white focus:outline-none focus:border-indigo-500"
+                />
+              </div>
+
+              <input
+                type="text"
+                required
+                value={transactionId}
+                onChange={(e) => setTransactionId(e.target.value)}
+                placeholder="Enter Transaction ID (TID) from SMS receipt"
+                className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3.5 py-2.5 text-sm text-white font-mono focus:outline-none focus:border-indigo-500"
+              />
+
+              {tidFeedback && (
+                <div className="p-2.5 rounded-xl bg-indigo-500/15 border border-indigo-500/30 text-indigo-200 text-xs">
+                  {tidFeedback}
+                </div>
+              )}
+
+              <button
+                type="submit"
+                disabled={submittingTid}
+                className="w-full py-2.5 rounded-xl font-bold text-sm bg-gradient-to-r from-emerald-600 to-teal-600 hover:opacity-95 disabled:opacity-50 text-white transition"
+              >
+                {submittingTid ? 'Submitting TID...' : `Confirm Payment (${selectedPack.priceLabel})`}
+              </button>
+            </form>
+
+            {/* Recent Top-Up History */}
+            {myRequests.length > 0 && (
+              <div className="border-t border-slate-800 pt-3 space-y-1.5">
+                <div className="text-[11px] font-semibold text-slate-400">Your Recent Top-Ups</div>
+                {myRequests.map((reqItem) => (
+                  <div
+                    key={reqItem.id}
+                    className="flex items-center justify-between text-[11px] bg-slate-950 px-3 py-1.5 rounded-lg border border-slate-800/80"
+                  >
+                    <span className="text-slate-300">
+                      +{reqItem.credits} Credits ({reqItem.payment_method}) • TID: {reqItem.transaction_id}
+                    </span>
+                    <span
+                      className={`font-semibold inline-flex items-center gap-1 ${
+                        reqItem.status === 'approved'
+                          ? 'text-emerald-400'
+                          : reqItem.status === 'rejected'
+                          ? 'text-red-400'
+                          : 'text-amber-300'
+                      }`}
+                    >
+                      {reqItem.status === 'approved' ? (
+                        <CheckCircle2 className="w-3 h-3" />
+                      ) : (
+                        <Clock className="w-3 h-3" />
+                      )}
+                      {reqItem.status}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Admin Verification Modal */}
+      {adminModalOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-sm px-4 overflow-y-auto py-6">
+          <div className="w-full max-w-2xl bg-slate-900 border border-slate-800 rounded-2xl p-6 space-y-4 shadow-2xl">
+            <div className="flex items-center justify-between">
+              <h3 className="text-lg font-bold text-white inline-flex items-center gap-2">
+                <ShieldAlert className="w-5 h-5 text-amber-400" /> Admin Payment Approvals
+              </h3>
+              <button
+                type="button"
+                onClick={() => setAdminModalOpen(false)}
+                className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <form onSubmit={handleLoadAdminRequests} className="flex gap-2">
+              <input
+                type="password"
+                required
+                value={adminPin}
+                onChange={(e) => setAdminPin(e.target.value)}
+                placeholder="Enter ADMIN_APPROVAL_PIN"
+                className="flex-1 bg-slate-950 border border-slate-700 rounded-xl px-3.5 py-2 text-sm text-white"
+              />
+              <button
+                type="submit"
+                disabled={adminLoading}
+                className="px-4 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-xs"
+              >
+                {adminLoading ? 'Loading...' : 'Load Requests'}
+              </button>
+            </form>
+
+            {adminError && (
+              <div className="p-2.5 rounded-xl bg-red-500/15 border border-red-500/30 text-red-300 text-xs">
+                {adminError}
+              </div>
+            )}
+
+            <div className="space-y-2 max-h-80 overflow-y-auto">
+              {adminRequests.length === 0 ? (
+                <p className="text-xs text-slate-400 text-center py-4">
+                  Enter your Admin PIN and click Load Requests to review incoming Easypaisa/JazzCash TIDs.
+                </p>
+              ) : (
+                adminRequests.map((item) => (
+                  <div
+                    key={item.id}
+                    className="flex flex-wrap items-center justify-between gap-2 bg-slate-950 border border-slate-800 rounded-xl p-3 text-xs"
+                  >
+                    <div>
+                      <div className="font-bold text-white">
+                        {item.user_email} • +{item.credits} Credits (Rs. {item.amount_pkr})
+                      </div>
+                      <div className="text-slate-400 mt-0.5">
+                        {item.payment_method.toUpperCase()} • Sender: {item.sender_phone} • TID:{' '}
+                        <span className="font-mono text-amber-300">{item.transaction_id}</span>
+                      </div>
+                    </div>
+
+                    {item.status === 'pending' ? (
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          disabled={adminLoading}
+                          onClick={() => handleAdminAction(item.id, 'approve')}
+                          className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-bold"
+                        >
+                          Approve
+                        </button>
+                        <button
+                          type="button"
+                          disabled={adminLoading}
+                          onClick={() => handleAdminAction(item.id, 'reject')}
+                          className="px-2.5 py-1.5 rounded-lg bg-red-600/20 hover:bg-red-600/30 text-red-300 border border-red-500/30"
+                        >
+                          Reject
+                        </button>
+                      </div>
+                    ) : (
+                      <span
+                        className={`font-bold uppercase ${
+                          item.status === 'approved' ? 'text-emerald-400' : 'text-red-400'
+                        }`}
+                      >
+                        {item.status}
+                      </span>
+                    )}
+                  </div>
+                ))
+              )}
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Sign In / Sign Up Modal */}
       {authModalOpen && (
