@@ -16,12 +16,13 @@ export default async function handler(req, res) {
 
   const apiKey = process.env.GEMINI_API_KEY;
   const supabaseUrl = process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL;
-  const serviceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
+  const supabaseKey =
+    process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.VITE_SUPABASE_PUBLISHABLE_KEY;
 
   if (!apiKey) {
     return res.status(500).json({ error: 'Server Gemini API key not configured' });
   }
-  if (!supabaseUrl || !serviceRoleKey) {
+  if (!supabaseUrl || !supabaseKey) {
     return res.status(500).json({ error: 'Server Supabase credentials not configured' });
   }
 
@@ -33,22 +34,28 @@ export default async function handler(req, res) {
       return res.status(401).json({ error: 'Unauthorized: Missing session token' });
     }
 
-    const supabaseAdmin = createClient(supabaseUrl, serviceRoleKey, {
+    // Attach user's Authorization header so RLS policies for auth.uid() work with any key format
+    const supabaseServer = createClient(supabaseUrl, supabaseKey, {
       auth: { autoRefreshToken: false, persistSession: false },
+      global: {
+        headers: {
+          Authorization: `Bearer ${token}`,
+        },
+      },
     });
 
-    const { data: userData, error: userError } = await supabaseAdmin.auth.getUser(token);
+    const { data: userData, error: userError } = await supabaseServer.auth.getUser(token);
     if (userError || !userData?.user) {
       return res.status(401).json({ error: 'Unauthorized: Invalid or expired session' });
     }
 
     const userId = userData.user.id;
 
-    // 2. Look up user's profile (supports both `id` and `user_id` column conventions)
+    // 2. Look up user's profile (authorized as user via JWT or bypassed via legacy service_role)
     let profile = null;
     let matchColumn = 'id';
 
-    const byId = await supabaseAdmin
+    const byId = await supabaseServer
       .from('profiles')
       .select('*')
       .eq('id', userId)
@@ -62,7 +69,7 @@ export default async function handler(req, res) {
       profile = byId.data;
       matchColumn = 'id';
     } else {
-      const byUserId = await supabaseAdmin
+      const byUserId = await supabaseServer
         .from('profiles')
         .select('*')
         .eq('user_id', userId)
@@ -89,8 +96,7 @@ export default async function handler(req, res) {
         currentCredits = profile.credit_balance;
       }
     } else {
-      // Fallback: calculate balance from credit_ledger if no profiles row exists
-      const { data: ledgerRows } = await supabaseAdmin
+      const { data: ledgerRows } = await supabaseServer
         .from('credit_ledger')
         .select('amount, delta, credits')
         .eq('user_id', userId);
@@ -101,9 +107,7 @@ export default async function handler(req, res) {
           return sum + Number(val || 0);
         }, 0);
       } else {
-        return res.status(403).json({
-          error: 'User profile not found (ensure SUPABASE_SERVICE_ROLE_KEY is your service_role JWT key)',
-        });
+        return res.status(403).json({ error: 'User profile not found' });
       }
     }
 
@@ -171,18 +175,18 @@ Rules:
 
     const parsed = JSON.parse(response.text);
 
-    // 4. Atomically deduct 1 credit on the server & log ledger entry
+    // 4. Deduct 1 credit & log ledger entry
     const nextBalance = Math.max(0, currentCredits - 1);
 
     if (profile) {
-      await supabaseAdmin
+      await supabaseServer
         .from('profiles')
         .update({ [creditColumn]: nextBalance })
         .eq(matchColumn, userId);
     }
 
     try {
-      await supabaseAdmin.from('credit_ledger').insert({
+      await supabaseServer.from('credit_ledger').insert({
         user_id: userId,
         delta: -1,
         reason: `Pro AI clip analysis (${parsed.length} clips)`,
