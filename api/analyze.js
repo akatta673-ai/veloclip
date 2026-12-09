@@ -1,4 +1,5 @@
 import { GoogleGenAI, Type } from '@google/genai';
+import { createClient } from '@supabase/supabase-js';
 
 export const config = {
   api: {
@@ -14,13 +15,66 @@ export default async function handler(req, res) {
   }
 
   const apiKey = process.env.GEMINI_API_KEY;
+  const supabaseUrl = process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL;
+  const serviceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
+
   if (!apiKey) {
     return res.status(500).json({ error: 'Server Gemini API key not configured' });
   }
+  if (!supabaseUrl || !serviceRoleKey) {
+    return res.status(500).json({ error: 'Server Supabase credentials not configured' });
+  }
 
   try {
-    const { audioBase64, mimeType = 'audio/mpeg', videoDurationSec, clipCount, durationRange } = req.body;
+    // 1. Verify Supabase Auth JWT from Authorization header
+    const authHeader = req.headers.authorization || '';
+    const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    if (!token) {
+      return res.status(401).json({ error: 'Unauthorized: Missing session token' });
+    }
 
+    const supabaseAdmin = createClient(supabaseUrl, serviceRoleKey, {
+      auth: { autoRefreshToken: false, persistSession: false },
+    });
+
+    const { data: userData, error: userError } = await supabaseAdmin.auth.getUser(token);
+    if (userError || !userData?.user) {
+      return res.status(401).json({ error: 'Unauthorized: Invalid or expired session' });
+    }
+
+    const userId = userData.user.id;
+
+    // 2. Check user's credit balance on the server
+    const { data: profile, error: profileError } = await supabaseAdmin
+      .from('profiles')
+      .select('*')
+      .eq('id', userId)
+      .maybeSingle();
+
+    if (profileError || !profile) {
+      return res.status(403).json({ error: 'User profile not found' });
+    }
+
+    let creditColumn = 'credits';
+    let currentCredits = 0;
+
+    if (typeof profile.credits_remaining === 'number') {
+      creditColumn = 'credits_remaining';
+      currentCredits = profile.credits_remaining;
+    } else if (typeof profile.credits === 'number') {
+      creditColumn = 'credits';
+      currentCredits = profile.credits;
+    } else if (typeof profile.credit_balance === 'number') {
+      creditColumn = 'credit_balance';
+      currentCredits = profile.credit_balance;
+    }
+
+    if (currentCredits < 1) {
+      return res.status(402).json({ error: 'Insufficient Pro credits (0 remaining)' });
+    }
+
+    // 3. Validate payload & run Gemini AI analysis
+    const { audioBase64, mimeType = 'audio/mpeg', videoDurationSec, clipCount, durationRange } = req.body;
     if (!audioBase64) {
       return res.status(400).json({ error: 'Missing audioBase64 payload' });
     }
@@ -78,7 +132,26 @@ Rules:
     });
 
     const parsed = JSON.parse(response.text);
-    return res.status(200).json({ clips: parsed });
+
+    // 4. Atomically deduct 1 credit on the server & log ledger entry
+    const nextBalance = Math.max(0, currentCredits - 1);
+    await supabaseAdmin
+      .from('profiles')
+      .update({ [creditColumn]: nextBalance })
+      .eq('id', userId);
+
+    try {
+      await supabaseAdmin.from('credit_ledger').insert({
+        user_id: userId,
+        delta: -1,
+        reason: `Pro AI clip analysis (${parsed.length} clips)`,
+      });
+    } catch (_) {}
+
+    return res.status(200).json({
+      clips: parsed,
+      creditsRemaining: nextBalance,
+    });
   } catch (err) {
     console.error('Server /api/analyze error:', err);
     return res.status(500).json({ error: err.message || 'Server AI analysis failed' });
