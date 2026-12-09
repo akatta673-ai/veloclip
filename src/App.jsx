@@ -1000,6 +1000,18 @@ export default function App() {
               >
                 {submittingTid ? 'Submitting TID...' : `Confirm Payment (${selectedPack.priceLabel})`}
               </button>
+              <a
+  href={`https://wa.me/923265974262?text=${encodeURIComponent(
+    `Hi! I just sent a VeloClip top-up payment (${selectedPack.credits} Credits - ${selectedPack.priceLabel})${
+      transactionId ? ` | TID: ${transactionId}` : ''
+    }. Please verify!`
+  )}`}
+  target="_blank"
+  rel="noopener noreferrer"
+  className="mt-3 w-full flex items-center justify-center gap-2 py-2.5 px-4 rounded-xl bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/40 text-emerald-300 text-xs font-semibold transition-colors"
+>
+  <span>💬 Need instant verification? Chat on WhatsApp</span>
+</a>
             </form>
 
             {/* Recent Top-Up History */}
