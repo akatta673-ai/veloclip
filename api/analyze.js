@@ -44,29 +44,67 @@ export default async function handler(req, res) {
 
     const userId = userData.user.id;
 
-    // 2. Check user's credit balance on the server
-    const { data: profile, error: profileError } = await supabaseAdmin
+    // 2. Look up user's profile (supports both `id` and `user_id` column conventions)
+    let profile = null;
+    let matchColumn = 'id';
+
+    const byId = await supabaseAdmin
       .from('profiles')
       .select('*')
       .eq('id', userId)
       .maybeSingle();
 
-    if (profileError || !profile) {
-      return res.status(403).json({ error: 'User profile not found' });
+    if (byId.error) {
+      return res.status(500).json({ error: `Database profile lookup error: ${byId.error.message}` });
+    }
+
+    if (byId.data) {
+      profile = byId.data;
+      matchColumn = 'id';
+    } else {
+      const byUserId = await supabaseAdmin
+        .from('profiles')
+        .select('*')
+        .eq('user_id', userId)
+        .maybeSingle();
+
+      if (byUserId.data) {
+        profile = byUserId.data;
+        matchColumn = 'user_id';
+      }
     }
 
     let creditColumn = 'credits';
     let currentCredits = 0;
 
-    if (typeof profile.credits_remaining === 'number') {
-      creditColumn = 'credits_remaining';
-      currentCredits = profile.credits_remaining;
-    } else if (typeof profile.credits === 'number') {
-      creditColumn = 'credits';
-      currentCredits = profile.credits;
-    } else if (typeof profile.credit_balance === 'number') {
-      creditColumn = 'credit_balance';
-      currentCredits = profile.credit_balance;
+    if (profile) {
+      if (typeof profile.credits_remaining === 'number') {
+        creditColumn = 'credits_remaining';
+        currentCredits = profile.credits_remaining;
+      } else if (typeof profile.credits === 'number') {
+        creditColumn = 'credits';
+        currentCredits = profile.credits;
+      } else if (typeof profile.credit_balance === 'number') {
+        creditColumn = 'credit_balance';
+        currentCredits = profile.credit_balance;
+      }
+    } else {
+      // Fallback: calculate balance from credit_ledger if no profiles row exists
+      const { data: ledgerRows } = await supabaseAdmin
+        .from('credit_ledger')
+        .select('amount, delta, credits')
+        .eq('user_id', userId);
+
+      if (Array.isArray(ledgerRows) && ledgerRows.length > 0) {
+        currentCredits = ledgerRows.reduce((sum, row) => {
+          const val = row.amount ?? row.delta ?? row.credits ?? 0;
+          return sum + Number(val || 0);
+        }, 0);
+      } else {
+        return res.status(403).json({
+          error: 'User profile not found (ensure SUPABASE_SERVICE_ROLE_KEY is your service_role JWT key)',
+        });
+      }
     }
 
     if (currentCredits < 1) {
@@ -135,10 +173,13 @@ Rules:
 
     // 4. Atomically deduct 1 credit on the server & log ledger entry
     const nextBalance = Math.max(0, currentCredits - 1);
-    await supabaseAdmin
-      .from('profiles')
-      .update({ [creditColumn]: nextBalance })
-      .eq('id', userId);
+
+    if (profile) {
+      await supabaseAdmin
+        .from('profiles')
+        .update({ [creditColumn]: nextBalance })
+        .eq(matchColumn, userId);
+    }
 
     try {
       await supabaseAdmin.from('credit_ledger').insert({
