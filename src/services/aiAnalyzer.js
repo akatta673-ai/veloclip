@@ -1,5 +1,41 @@
 import { GoogleGenAI, Type, createPartFromUri } from '@google/genai';
 
+function blobToBase64(blob) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onloadend = () => {
+      const dataUrl = reader.result || '';
+      const base64 = String(dataUrl).split(',')[1] || '';
+      resolve(base64);
+    };
+    reader.onerror = reject;
+    reader.readAsDataURL(blob);
+  });
+}
+
+export async function analyzeAudioWithProBackend({ audioBlob, videoDurationSec, clipCount, durationRange }) {
+  const audioBase64 = await blobToBase64(audioBlob);
+
+  const response = await fetch('/api/analyze', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      audioBase64,
+      mimeType: audioBlob.type || 'audio/mpeg',
+      videoDurationSec,
+      clipCount,
+      durationRange,
+    }),
+  });
+
+  const data = await response.json();
+  if (!response.ok) {
+    throw new Error(data.error || 'Pro AI analysis failed on server');
+  }
+
+  return normalizeClipSegments(data.clips, videoDurationSec);
+}
+
 export async function analyzeAudioWithBYOK({ apiKey, audioBlob, videoDurationSec, clipCount, durationRange }) {
   const ai = new GoogleGenAI({ apiKey: apiKey.trim() });
   const uploadedFile = await ai.files.upload({
