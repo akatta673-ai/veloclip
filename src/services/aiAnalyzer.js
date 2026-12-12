@@ -65,12 +65,17 @@ Rules:
 4. Estimate horizontal speaker focus offset ("subjectOffsetRatio" from 0.25 to 0.75, default 0.5 for center).`;
 
   try {
-    const response = await ai.models.generateContent({
-      model: 'gemini-3.5-flash-lite',
-      contents: [
-        createPartFromUri(uploadedFile.uri, uploadedFile.mimeType),
-        prompt,
-      ],
+        const models = ['gemini-3.5-flash-lite', 'gemini-3.6-flash', 'gemini-3.8-flash'];
+    let response;
+    for (const model of models) {
+      try {
+        response = await ai.models.generateContent({
+          model,
+          contents: [
+            createPartFromUri(uploadedFile.uri, uploadedFile.mimeType),
+            prompt,
+          ],
+
       config: {
         responseMimeType: 'application/json',
         responseSchema: {
@@ -101,6 +106,14 @@ Rules:
         },
       },
     });
+                if (response) break;
+      } catch (err) {
+        const msg = String(err?.message || '');
+        const isBusy = err?.status === 503 || msg.includes('503') || msg.includes('UNAVAILABLE');
+        if (!isBusy || model === models[models.length - 1]) throw err;
+      }
+    }
+
 
     const parsed = JSON.parse(response.text);
     return normalizeClipSegments(parsed, videoDurationSec);
